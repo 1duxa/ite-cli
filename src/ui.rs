@@ -12,7 +12,7 @@ use ratatui::{
 use crate::{
     app::{App, Edit, Login, Mode, PLACES, Page, Pane, Picker, Sync, Target, day_index},
     input::TextInput,
-    model::{Entry, Status, Task, hhmm, last_day, same_month},
+    model::{DESC_MAX, Entry, Status, Task, WE_PAY, desc_len, hhmm, last_day, same_month},
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -62,7 +62,7 @@ fn popup(f: &mut Frame, width: u16, height: u16) -> Rect {
 }
 
 /// A bordered text box. Scrolls to keep the cursor in view.
-fn text_box(f: &mut Frame, area: Rect, title: &'static str, t: &TextInput, focused: bool, secret: bool) {
+fn text_box(f: &mut Frame, area: Rect, title: impl Into<Line<'static>>, t: &TextInput, focused: bool, secret: bool) {
     let b = block(title, focused);
     let inner = b.inner(area);
     let shown = if secret {
@@ -121,7 +121,7 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
         (Mode::Filter, ..) => "type to search · Enter keep · Esc clear",
         (_, Page::Tasks, _) => "j/k move · / search · Space add to or remove from buffer · 1-9 put in slot · r refresh · ? help",
         (_, _, Pane::Buffer) => "j/k move · Enter assign to entry · t pick task · J/K reorder · d remove · Alt+2 log · ? help",
-        _ => "j/k entry · h/l day · a add · i edit · t task · 1-9 from buffer · d delete · u undo · y/p copy · ? help",
+        _ => "j/k entry · h/l day · a add · i edit · t task · 1-9 from buffer · m who pays · d delete · u undo · y/p copy · ? help",
     };
     let msg = match &app.msg {
         Some((s, true)) => s.as_str().red(),
@@ -169,7 +169,7 @@ fn tasks(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(table, list, &mut state);
 
     if let Some(t) = found.get(at) {
-        let text = Paragraph::new(t.name.as_str()).wrap(Wrap { trim: true });
+        let text = Paragraph::new(format!("{}\n{}", t.name, t.comment)).wrap(Wrap { trim: true });
         f.render_widget(text.block(block(format!(" {} ", t.code()), false)), detail);
     }
 }
@@ -229,7 +229,7 @@ fn log(f: &mut Frame, app: &App, area: Rect) {
         format!("  {}", hours(total)).fg(ACCENT),
     ];
     if let Some((from, to)) = app.badges.get(&app.day) {
-        head.push(format!("  office {}–{}", hhmm(*from), hhmm(*to)).fg(DIM));
+        head.push(format!("  office {}–{}", hhmm(*from), to.map(hhmm).unwrap_or_default()).fg(DIM));
     }
     f.render_widget(Line::from(head), title);
 
@@ -246,6 +246,7 @@ fn log(f: &mut Frame, app: &App, area: Rect) {
             Cell::from(format!("{}–{}", hhmm(e.cur.from), hhmm(e.cur.to))),
             Cell::from(hours(e.cur.minutes())).fg(DIM),
             Cell::from(task),
+            Cell::from(e.cur.kitt.clone().unwrap_or_default()).fg(Color::Yellow),
             Cell::from(desc),
         ]);
         if e.deleted { row.crossed_out().fg(DIM) } else { row }
@@ -256,6 +257,7 @@ fn log(f: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(11),
         Constraint::Length(5),
         Constraint::Length(code as u16),
+        Constraint::Length(1),
         Constraint::Min(5),
     ];
     let at = entries.iter().position(|e| Some(e.key) == app.sel);
@@ -319,12 +321,20 @@ fn details(f: &mut Frame, app: &App, e: &Entry, area: Rect) {
     } else {
         lines.push(Line::from(vec![
             format!("{} {} {}  ", e.cur.kpld, e.cur.obj, e.cur.kzaj).fg(ACCENT),
-            app.task_name(e.cur.kpld).unwrap_or_default().replace('\n', " ").into(),
+            app.state.task(e.cur.kpld).map_or("", |t| &t.name).replace('\n', " ").into(),
         ]));
     }
     lines.push(match &e.error {
-        Some(err) => Line::from(format!("Not sent: {err}").red()),
-        None => Line::from(vec![place.fg(DIM), " (w changes)".fg(DIM)]),
+        Some(err) => Line::from(format!("Attention: {err}").red()),
+        None => {
+            let payer = match e.cur.kitt.as_deref() {
+                None => String::new(),
+                Some("") => " · customer pays (m changes)".into(),
+                Some(WE_PAY) => " · we pay (m changes)".into(),
+                Some(other) => format!(" · pricing type {other} (m changes)"),
+            };
+            Line::from(vec![place.fg(DIM), " (w changes)".fg(DIM), payer.fg(DIM)])
+        }
     });
     let [info, boxes] = Layout::vertical([Constraint::Length(2), Constraint::Min(3)]).areas(area);
     f.render_widget(Paragraph::new(lines), info);
@@ -339,7 +349,11 @@ fn details(f: &mut Frame, app: &App, e: &Entry, area: Rect) {
             (&shown, None)
         }
     };
-    for (i, (area, title)) in [(desc, " Description "), (from, " From "), (to, " To ")].into_iter().enumerate() {
+    let used = desc_len(&inputs[0].text());
+    let count = format!("{used}/{DESC_MAX} ");
+    let count = if used > DESC_MAX { count.red().bold() } else { count.fg(DIM) };
+    let title = Line::from(vec![" Description ".into(), count]);
+    for (i, (area, title)) in [(desc, title), (from, " From ".into()), (to, " To ".into())].into_iter().enumerate() {
         text_box(f, area, title, &inputs[i], focus == Some(i), false);
     }
 }
@@ -394,6 +408,7 @@ fn help(f: &mut Frame) {
         ("a", "add an entry after the last one"),
         ("i  Enter", "edit description and time"),
         ("t", "search for a task"),
+        ("m", "who pays: customer or us (А)"),
         ("w", "change place of work"),
         ("y p", "copy and paste an entry"),
         ("d  u", "delete, undo"),

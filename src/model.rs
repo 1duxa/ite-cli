@@ -12,12 +12,28 @@ use serde::{Deserialize, Serialize};
 
 pub const SLOTS: usize = 9;
 
+/// Longest description the server stores.
+pub const DESC_MAX: usize = 254;
+
+/// Length as the server counts it, in UTF-16 units.
+pub fn desc_len(s: &str) -> usize {
+    s.trim().encode_utf16().count()
+}
+
+/// `KITT` when our side pays (Cyrillic А). Empty means the customer pays.
+pub const WE_PAY: &str = "\u{410}";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Task {
     pub kpld: u64,
     pub name: String,
     pub obj: String,
     pub kzaj: String,
+    /// `PLDSQL.COMMENT1`, the text a description on this task starts with.
+    pub comment: String,
+    /// Pricing type; `None` if the server does not report it.
+    pub kitt: Option<String>,
 }
 
 impl Task {
@@ -31,7 +47,7 @@ impl Task {
 
     /// Every word of `query` (already lowercase) must occur somewhere.
     pub fn matches(&self, query: &str) -> bool {
-        let hay = format!("{} {}", self.code(), self.name).to_lowercase();
+        let hay = format!("{} {} {}", self.code(), self.name, self.comment).to_lowercase();
         query.split_whitespace().all(|w| hay.contains(w))
     }
 }
@@ -47,6 +63,8 @@ pub struct Fields {
     pub kzaj: String,
     pub desc: String,
     pub place: String,
+    /// Pricing type; `None` leaves the choice to the server.
+    pub kitt: Option<String>,
 }
 
 impl Fields {
@@ -54,11 +72,17 @@ impl Fields {
         self.to.saturating_sub(self.from).into()
     }
 
-    /// Equality on what the user edits; `obj` and `kzaj` follow from `kpld`.
+    /// Equality on what the user edits, except the pricing type; `obj` and
+    /// `kzaj` follow from `kpld`.
     pub fn same(&self, o: &Fields) -> bool {
         (self.date, self.from, self.to, self.kpld) == (o.date, o.from, o.to, o.kpld)
             && self.desc.trim() == o.desc.trim()
             && self.place == o.place
+    }
+
+    /// `same`, and no disagreement about a pricing type both sides know.
+    fn agrees(&self, o: &Fields) -> bool {
+        self.same(o) && (self.kitt.is_none() || o.kitt.is_none() || self.kitt == o.kitt)
     }
 }
 
@@ -86,7 +110,9 @@ impl Entry {
         match &self.base {
             None => Status::New,
             Some(_) if self.deleted => Status::Deleted,
-            Some((_, b)) if b.same(&self.cur) => Status::Synced,
+            Some((_, b)) if b.same(&self.cur) && (self.cur.kitt.is_none() || self.cur.kitt == b.kitt) => {
+                Status::Synced
+            }
             Some(_) => Status::Modified,
         }
     }
@@ -124,6 +150,35 @@ impl State {
                 Some(x) => x.clone_from(t),
                 None => self.tasks.push(t.clone()),
             }
+            for slot in self.buffer.iter_mut().flatten().filter(|b| b.kpld == t.kpld) {
+                slot.clone_from(t);
+            }
+        }
+    }
+
+    pub fn task(&self, kpld: u64) -> Option<&Task> {
+        self.buffer.iter().flatten().chain(&self.tasks).find(|t| t.kpld == kpld)
+    }
+
+    /// The description after moving an entry from task `old` to `new`.
+    /// Text the user wrote stays; text we filled in for `old` goes.
+    pub fn describe(&self, old: u64, new: &Task, desc: &str) -> String {
+        let default = |t: &Task| t.name.chars().take(DESC_MAX).collect::<String>();
+        let mut own = desc.trim();
+        if let Some(old) = self.task(old) {
+            if !old.comment.is_empty() {
+                own = own.strip_prefix(&old.comment).unwrap_or(own).trim();
+            }
+            if own == default(old).trim() {
+                own = "";
+            }
+        }
+        if !new.comment.is_empty() && !own.starts_with(&new.comment) {
+            format!("{} {own}", new.comment).trim_end().into()
+        } else if own.is_empty() {
+            default(new)
+        } else {
+            own.into()
         }
     }
 
@@ -138,10 +193,10 @@ impl State {
                 self.entries.iter().position(|e| e.base.as_ref().is_some_and(|b| b.0 == id));
             if let Some(i) = known {
                 let e = &mut self.entries[i];
-                let changed = e.base.as_ref().is_some_and(|b| !b.1.same(&f));
+                let changed = e.base.as_ref().is_some_and(|b| !b.1.agrees(&f));
                 if !e.dirty() {
                     e.cur = f.clone();
-                } else if changed && (e.deleted || !e.cur.same(&f)) {
+                } else if changed && (e.deleted || !e.cur.agrees(&f)) {
                     e.error = Some("also changed on the server; sync again to overwrite it".into());
                     conflicts.insert(e.key);
                 }
@@ -150,7 +205,8 @@ impl State {
                 self.entries.iter_mut().find(|e| e.base.is_none() && e.cur.same(&f))
             {
                 // Sent earlier, but the reply got lost: do not create it twice.
-                e.cur = f.clone();
+                let kitt = e.cur.kitt.take();
+                e.cur = Fields { kitt: kitt.or(f.kitt.clone()), ..f.clone() };
                 e.base = Some((id, f));
                 e.error = None;
             } else {
@@ -262,6 +318,59 @@ mod tests {
         for s in ["", "24", "9:60", "abc", "9:", "+9", "12345", "дві"] {
             assert_eq!(parse_time(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn long_task_names_are_cut_to_fit() {
+        let t = Task { kpld: 1, name: "я".repeat(300), ..Default::default() };
+        assert_eq!(desc_len(&State::default().describe(0, &t, "")), DESC_MAX);
+    }
+
+    #[test]
+    fn descriptions_start_with_the_task_comment() {
+        let task = |kpld, name: &str, comment: &str| Task {
+            kpld,
+            name: name.into(),
+            comment: comment.into(),
+            ..Default::default()
+        };
+        let (one, two, plain) = (task(7, "a", "link/7 ;"), task(8, "b", "link/8 ;"), task(9, "Нарада", ""));
+        let s = State { tasks: vec![one.clone(), two.clone(), plain.clone()], ..Default::default() };
+        assert_eq!(s.describe(0, &one, ""), "link/7 ;");
+        assert_eq!(s.describe(0, &one, "зробив"), "link/7 ; зробив");
+        assert_eq!(s.describe(0, &one, "link/7 ; зробив"), "link/7 ; зробив");
+        assert_eq!(s.describe(7, &one, "link/7 ; зробив"), "link/7 ; зробив");
+        assert_eq!(s.describe(7, &two, "link/7 ; зробив"), "link/8 ; зробив");
+        assert_eq!(s.describe(9, &one, "Нарада"), "link/7 ;");
+        assert_eq!(s.describe(7, &plain, "link/7 ;"), "Нарада");
+        assert_eq!(s.describe(0, &plain, "своє"), "своє");
+    }
+
+    #[test]
+    fn pricing_type() {
+        let k = |kitt: Option<&str>| Fields { kitt: kitt.map(Into::into), ..f(1, "x") };
+        let mut s = State::default();
+        // Appearing on the server for the first time is not a change.
+        let key = s.add(Some((1, k(None))), Fields { desc: "mine".into(), ..k(None) });
+        assert!(s.merge(day(1), vec![(1, k(Some("")))]).is_empty());
+        s.get(key).unwrap().cur = k(Some(WE_PAY));
+        assert_eq!(s.get(key).unwrap().status(), Status::Modified);
+        s.get(key).unwrap().cur = k(None);
+        assert_eq!(s.get(key).unwrap().status(), Status::Synced);
+        // Changed on the server while we edited something else.
+        s.get(key).unwrap().cur = Fields { desc: "mine".into(), ..k(Some("")) };
+        assert_eq!(s.merge(day(1), vec![(1, k(Some(WE_PAY)))]).len(), 1);
+        // Adopting a lost create keeps the choice made here.
+        let mut s = State::default();
+        let key = s.add(None, k(Some(WE_PAY)));
+        s.merge(day(1), vec![(1, k(Some("")))]);
+        assert_eq!((s.entries.len(), s.get(key).unwrap().status()), (1, Status::Modified));
+    }
+
+    #[test]
+    fn reads_tasks_saved_by_older_versions() {
+        let t: Task = serde_json::from_str(r#"{"kpld":1,"name":"a","obj":"","kzaj":""}"#).unwrap();
+        assert_eq!((t.kpld, t.kitt), (1, None));
     }
 
     #[test]

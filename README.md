@@ -40,6 +40,12 @@ Entries are saved locally as you type them and reach the server only on
 | h l, j k | arrows | day, entry |
 | a, i, t | | add, edit, pick a task |
 
+Assigning a task starts the description with the task's `COMMENT1` (the reply line
+of a support ticket), or with its name if there is none, and copies its pricing
+type `KITT`. **m** switches the entry between the customer paying (empty) and us
+paying (`А`). Both need a server whose `GetPld` returns `comment1` and `kitt`, and
+whose `GetPlu`, `AddPlu` and `UpdPlu` handle `KITT`.
+
 The fallbacks are for terminals that cannot report the first set: Ctrl+digit
 needs the kitty keyboard protocol (foot, kitty, WezTerm, Ghostty, Alacritty), and
 Windows Terminal uses Ctrl+Alt+digit to switch its own tabs. Letter keys also

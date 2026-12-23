@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{Value, json};
 use ureq::{
     Agent,
@@ -38,8 +38,8 @@ impl std::fmt::Display for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// Badge-in and badge-out (СКД): date, first and last minute of the day.
-pub type Badge = (NaiveDate, u16, u16);
+/// Badge-in and badge-out (СКД) as minutes; no badge-out while still at work.
+pub type Badge = (NaiveDate, u16, Option<u16>);
 
 /// Entries with their server ids, and badge times.
 pub type MonthData = (Vec<(u64, Fields)>, Vec<Badge>);
@@ -71,7 +71,7 @@ pub enum Resp {
     Search(String, Result<Vec<Task>>),
     Month(NaiveDate, Result<MonthData>),
     /// The operation comes back with the server id and value it now has.
-    Pushed(Op, Result<(u64, Fields)>),
+    Pushed(Box<Op>, Result<(u64, Fields)>),
     PushDone,
 }
 
@@ -100,7 +100,7 @@ pub fn worker(base: String, profile: String, rx: Receiver<Req>, tx: Sender<Resp>
                     if let Err(e @ (Error::Net(_) | Error::Auth(_))) = &r {
                         down = Some(e.clone());
                     }
-                    if tx.send(Resp::Pushed(op, r)).is_err() {
+                    if tx.send(Resp::Pushed(Box::new(op), r)).is_err() {
                         return;
                     }
                 }
@@ -204,6 +204,8 @@ impl Client {
                 name: text(v, &["npld", "name", "text"]),
                 obj: text(v, &["pldObjCode", "objCode"]),
                 kzaj: text(v, &["pldKzaj", "kzajCode"]),
+                comment: text(v, &["comment1", "comment"]),
+                kitt: kitt(v),
             })
             .filter(|t| t.kpld != 0)
             .collect())
@@ -232,6 +234,9 @@ impl Client {
         if id != 0 {
             record["id"] = id.into();
         }
+        if let Some(kitt) = &fields.kitt {
+            record["KITT"] = kitt.as_str().into();
+        }
         let v = self.authed(|agent, base, ticket| {
             let r = agent
                 .post(format!("{base}/ws/api/_PLUEDITOR_{api}"))
@@ -254,6 +259,8 @@ impl Client {
                 *slot = code;
             }
         }
+        // What was stored, so that an ignored pricing type gets noticed.
+        fields.kitt = kitt(codes);
         match (api, number(&v, &["Id"])) {
             ("ADD", 0) => Err(Error::Server("Server did not return an id".into())),
             ("ADD", new) => Ok((new, fields)),
@@ -300,6 +307,10 @@ fn text(v: &Value, names: &[&str]) -> String {
     }
 }
 
+fn kitt(v: &Value) -> Option<String> {
+    field(v, &["kitt"]).map(|_| text(v, &["kitt"]))
+}
+
 fn number(v: &Value, names: &[&str]) -> u64 {
     match field(v, names) {
         Some(Value::Number(n)) => n.as_u64().or(n.as_f64().map(|f| f as u64)).unwrap_or(0),
@@ -327,6 +338,7 @@ fn entry(v: &Value) -> Option<(u64, Fields)> {
         kzaj: text(v, &["kzajCode"]),
         desc: text(v, &["description"]),
         place: text(v, &["placeWork", "place_work"]),
+        kitt: kitt(v),
     };
     (id != 0).then_some((id, fields))
 }
@@ -339,9 +351,12 @@ fn badge(v: &Value) -> Option<Badge> {
             .ok()
             .or_else(|| NaiveDateTime::parse_from_str(s.get(..16)?, "%Y-%m-%dT%H:%M").ok())
     };
-    let (from, to) = (at(&["DateFrom", "from"])?, at(&["DateTo", "to"])?);
+    // The server sends year 1 for a time that has not come yet.
+    let real = |d: &NaiveDateTime| d.year() > 1;
+    let from = at(&["DateFrom", "from"]).filter(real)?;
+    let to = at(&["DateTo", "to"]).filter(real);
     let minute = |d: NaiveDateTime| (d.hour() * 60 + d.minute()) as u16;
-    Some((from.date(), minute(from), minute(to)))
+    Some((from.date(), minute(from), to.map(minute)))
 }
 
 #[cfg(test)]
@@ -360,6 +375,9 @@ mod tests {
     #[test]
     fn reads_badge_times() {
         let v = json!({"DateFrom": "2026-12-01T08:55:10", "DateTo": "2026-12-01T18:01:00"});
-        assert_eq!(badge(&v).unwrap(), ("2026-12-01".parse().unwrap(), 535, 1081));
+        assert_eq!(badge(&v).unwrap(), ("2026-12-01".parse().unwrap(), 535, Some(1081)));
+        let v = json!({"DateFrom": "2026-12-01T08:55:10", "DateTo": "0001-01-01T00:00:00"});
+        assert_eq!(badge(&v).unwrap().2, None);
+        assert!(badge(&json!({"DateFrom": "0001-01-01T00:00:00", "DateTo": "0001-01-01T00:00:00"})).is_none());
     }
 }

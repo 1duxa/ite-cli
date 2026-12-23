@@ -104,7 +104,7 @@ pub struct App {
     pub user: String,
     pub online: bool,
     pub waiting: usize,
-    pub badges: HashMap<NaiveDate, (u16, u16)>,
+    pub badges: HashMap<NaiveDate, (u16, Option<u16>)>,
     pub msg: Option<(String, bool)>,
     /// Terminal cannot report Ctrl+digit; show the fallback keys instead.
     pub basic_keys: bool,
@@ -242,11 +242,6 @@ impl App {
         v
     }
 
-    pub fn task_name(&self, kpld: u64) -> Option<&str> {
-        let known = self.state.buffer.iter().flatten().chain(&self.state.tasks);
-        known.into_iter().find(|t| t.kpld == kpld).map(|t| t.name.as_str())
-    }
-
     /// Local matches, then whatever the server found for the same text.
     pub fn find_tasks(&self, query: &str, buffer_first: bool) -> Vec<&Task> {
         let q = query.trim().to_lowercase();
@@ -323,12 +318,14 @@ impl App {
             },
             Resp::Tasks(Ok(tasks)) => {
                 self.online = true;
-                self.state.tasks = tasks;
+                self.state.tasks.clear();
+                self.state.learn(&tasks);
                 self.hits = Default::default();
                 self.save = true;
             }
             Resp::Search(q, Ok(tasks)) => {
                 self.state.learn(&tasks);
+                self.save = true;
                 self.hits = (q, tasks.iter().map(|t| t.kpld).collect());
             }
             Resp::Month(month, Ok((entries, badges))) => {
@@ -363,7 +360,7 @@ impl App {
                 }
                 self.on_error(e);
             }
-            Resp::Pushed(op, result) => self.pushed(op, result),
+            Resp::Pushed(op, result) => self.pushed(*op, result),
             Resp::PushDone => {
                 if let Sync::Push { ok, failed, held, .. } = self.sync {
                     let mut s = format!("Sent {}", entries_n(ok));
@@ -431,6 +428,11 @@ impl App {
                     held += 1;
                     continue;
                 }
+                _ if desc_len(&e.cur.desc) > DESC_MAX => {
+                    e.error = Some(too_long(&e.cur.desc));
+                    held += 1;
+                    continue;
+                }
                 (_, Some((id, _))) => OpKind::Update(*id, e.cur.clone()),
                 (_, None) => OpKind::Create(e.cur.clone()),
             };
@@ -441,7 +443,11 @@ impl App {
     }
 
     fn pushed(&mut self, op: Op, result: Result<(u64, Fields), crate::api::Error>) {
-        let good = result.is_ok();
+        let mut good = result.is_ok();
+        let wanted = match &op.kind {
+            OpKind::Create(f) | OpKind::Update(_, f) => f.kitt.clone(),
+            OpKind::Delete(_) => None,
+        };
         match result {
             Ok(_) if matches!(op.kind, OpKind::Delete(_)) => {
                 self.state.entries.retain(|e| e.key != op.key);
@@ -450,6 +456,11 @@ impl App {
             Ok((id, fields)) => {
                 if let Some(e) = self.state.get(op.key) {
                     e.cur = fields.clone();
+                    if wanted.is_some() && wanted != fields.kitt {
+                        good = false;
+                        e.cur.kitt = wanted;
+                        e.error = Some("saved, but the server did not store who pays".into());
+                    }
                     e.base = Some((id, fields));
                 }
             }
@@ -511,23 +522,27 @@ impl App {
         if !self.change() {
             return;
         }
+        let was = self.state.get(key).map_or(0, |e| e.cur.kpld);
+        let text = match &self.mode {
+            // An open description box holds newer text than the entry.
+            Mode::Edit(ed) if ed.key == key => ed.boxes[0].text(),
+            _ => self.state.get(key).map(|e| e.cur.desc.clone()).unwrap_or_default(),
+        };
+        let desc = self.state.describe(was, t, &text);
         if let Some(e) = self.state.get(key) {
             let old = std::mem::replace(&mut e.cur.kpld, t.kpld);
             if old != t.kpld {
                 e.cur.obj.clone_from(&t.obj);
                 e.cur.kzaj.clone_from(&t.kzaj);
+                e.cur.kitt.clone_from(&t.kitt);
             }
-            if e.cur.desc.trim().is_empty() {
-                e.cur.desc.clone_from(&t.name);
-            }
+            e.cur.desc.clone_from(&desc);
             e.error = None;
         }
-        // Keep an open description box in step with the default text.
         if let Mode::Edit(ed) = &mut self.mode
             && ed.key == key
-            && ed.boxes[0].text().trim().is_empty()
         {
-            ed.boxes[0] = TextInput::new(&t.name);
+            ed.boxes[0] = TextInput::new(&desc);
         }
         self.say(format!("Task {}", t.code()));
     }
@@ -547,7 +562,10 @@ impl App {
         }
         let Some(key) = self.selected() else { return };
         let Some(f) = self.state.get(key).map(|e| e.cur.clone()) else { return };
-        let mut boxes = [f.desc.clone(), hhmm(f.from), hhmm(f.to)].map(|s| TextInput::new(&s));
+        // Ready to type after the text that came with the task.
+        let bare = self.state.task(f.kpld).is_some_and(|t| !t.comment.is_empty() && t.comment == f.desc);
+        let desc = if bare { format!("{} ", f.desc) } else { f.desc };
+        let mut boxes = [desc, hhmm(f.from), hhmm(f.to)].map(|s| TextInput::new(&s));
         boxes[1].replace = true;
         boxes[2].replace = true;
         self.mode = Mode::Edit(Edit { key, boxes, focus: 0 });
@@ -557,6 +575,11 @@ impl App {
     fn commit_edit(&mut self) -> bool {
         let Mode::Edit(ed) = &mut self.mode else { return true };
         let (key, desc) = (ed.key, ed.boxes[0].text().trim().to_string());
+        if desc_len(&desc) > DESC_MAX {
+            ed.focus = 0;
+            self.fail(too_long(&desc));
+            return false;
+        }
         let (from, to) = (parse_time(&ed.boxes[1].text()), parse_time(&ed.boxes[2].text()));
         let (from, to) = match (from, to) {
             (Some(f), Some(t)) if f < t => (f, t),
@@ -593,7 +616,7 @@ impl App {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         let line = s.replace('\n', " ");
         match &mut self.mode {
-            Mode::Edit(e) if e.focus == 0 => e.boxes[0].insert(&s),
+            Mode::Edit(e) if e.focus == 0 => e.boxes[0].insert(s.trim_end_matches('\n')),
             Mode::Edit(e) => e.boxes[e.focus].insert(line.trim()),
             Mode::Login(l) => l.boxes[l.focus].insert(line.trim()),
             Mode::Picker(p) => {
@@ -932,6 +955,7 @@ impl App {
                 None => self.say("Nothing copied yet, y copies the entry"),
             },
             (_, 'w') => self.next_place(),
+            (_, 'm') => self.toggle_payer(),
             (_, 'u') => match (self.syncing(), self.undo.pop()) {
                 (true, _) => self.say("Sync is running, one moment…"),
                 (_, Some(old)) => {
@@ -969,6 +993,27 @@ impl App {
         }
     }
 
+    /// Switch between the customer paying and our side paying.
+    fn toggle_payer(&mut self) {
+        let Some(key) = self.selected() else { return };
+        let in_tasks = self.state.tasks.iter().any(|t| t.kitt.is_some());
+        let supported = self.state.get(key).is_some_and(|e| match &e.base {
+            Some((_, b)) => b.kitt.is_some(),
+            None => in_tasks,
+        });
+        if !supported {
+            return self.fail("The server does not report the pricing type (KITT) yet".into());
+        }
+        if !self.change() {
+            return;
+        }
+        let Some(e) = self.state.get(key) else { return };
+        let ours = e.cur.kitt.as_deref() == Some(WE_PAY);
+        e.cur.kitt = Some(if ours { "" } else { WE_PAY }.into());
+        e.error = None;
+        self.say(if ours { "Customer pays" } else { "We pay" });
+    }
+
     fn next_place(&mut self) {
         let Some(key) = self.selected() else { return };
         if !self.change() {
@@ -980,6 +1025,10 @@ impl App {
         self.state.last_place = PLACES[i].0.into();
         self.say(format!("Place of work: {}", PLACES[i].1));
     }
+}
+
+fn too_long(desc: &str) -> String {
+    format!("description is {} over the {DESC_MAX} character limit", desc_len(desc) - DESC_MAX)
 }
 
 fn entries_n(n: usize) -> String {
