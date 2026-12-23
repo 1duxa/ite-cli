@@ -3,9 +3,30 @@
 Terminal time tracking for IT-Enterprise PLU, a keyboard version of
 [PLU Editor](https://sergeymaximenko.github.io/PluEditor/).
 
-    cargo install --path .
     ite-cli            # open the app, ? shows all keys
     ite-cli logout     # forget the stored login and password
+
+## Install or update
+
+The repository is private, so downloads need the GitHub CLI, logged in with
+`gh auth login`.
+
+Linux (`~/.local/bin` must be in `PATH`):
+
+    mkdir -p ~/.local/bin
+    gh release download -R 1duxa/ite-cli -p ite-cli-linux-x86_64 -O ~/.local/bin/ite-cli --clobber
+    chmod +x ~/.local/bin/ite-cli
+
+Windows (PowerShell; WindowsApps is already in `PATH`):
+
+    gh release download -R 1duxa/ite-cli -p ite-cli-windows-x86_64.exe -O "$env:LOCALAPPDATA\Microsoft\WindowsApps\ite-cli.exe" --clobber
+
+From source: `cargo install --path .`
+
+To release, raise `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock`
+follows, commit, then push a matching tag: `git tag v0.2.0 && git push origin main v0.2.0`.
+
+## Use
 
 Entries are saved locally as you type them and reach the server only on
 **Ctrl+Enter**. The badge in the top right shows `SYNC-ed` or how many are waiting.

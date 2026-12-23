@@ -1,0 +1,81 @@
+name: CI
+
+# Every push is tested and built. A tag such as v0.1.0 also publishes the
+# binaries as a GitHub release.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl gives a static binary that runs on any distribution.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            built: ite-cli
+            asset: ite-cli-linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            built: ite-cli.exe
+            asset: ite-cli-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target "$CARGO_BUILD_TARGET"
+          rustup default stable
+      - name: Install musl compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
+      - name: Tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Smoke test
+        run: |
+          mkdir dist
+          cp "target/$CARGO_BUILD_TARGET/release/${{ matrix.built }}" "dist/${{ matrix.asset }}"
+          "dist/${{ matrix.asset }}" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

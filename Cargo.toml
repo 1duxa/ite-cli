@@ -22,3 +22,6 @@ keyring = { version = "3.6", default-features = false, features = ["windows-nati
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+[profile.release]
+strip = true
