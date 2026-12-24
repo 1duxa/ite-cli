@@ -1,6 +1,6 @@
 //! Drawing. Reads the application state, never changes it.
 
-use chrono::{Datelike, Local, NaiveDate, Weekday};
+use chrono::{Datelike, Local, NaiveDate, Timelike, Weekday};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, Edit, Login, Mode, Number, PLACES, Pane, Picker, Sync, Target, day_index},
+    app::{App, Edit, Login, Mode, Number, PLACES, Pane, Picker, Sync, Target, day_index, overlaps},
     input::TextInput,
     model::{DESC_MAX, Entry, Status, WE_PAY, desc_len, hhmm, last_day, same_month},
 };
@@ -78,7 +78,17 @@ fn text_box(f: &mut Frame, area: Rect, title: impl Into<Line<'static>>, t: &Text
 }
 
 fn header(f: &mut Frame, app: &App, area: Rect) {
-    let left = Line::from(app.day.format(" %B %Y").to_string().bold());
+    let mut left = Line::from(app.day.format(" %B %Y").to_string().bold());
+    if let Some((key, second)) = app.state.running
+        && let Some(e) = app.state.entries.iter().find(|e| e.key == key)
+    {
+        let past = Local::now().num_seconds_from_midnight().saturating_sub(u32::from(e.cur.from) * 60 + second);
+        let time = format!(" REC {}:{:02}:{:02} ", past / 3600, past / 60 % 60, past % 60);
+        left.push_span("   ");
+        left.push_span(format!(" {}", light()).white().on_red());
+        left.push_span(time.white().on_red().bold());
+        left.push_span(" Space stops".fg(DIM));
+    }
     let n = app.unsynced();
     let sync = match &app.sync {
         Sync::Pull { .. } => " Checking the server… ".black().on_yellow(),
@@ -102,11 +112,12 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
 
 fn footer(f: &mut Frame, app: &App, area: Rect) {
     let hint = match (&app.mode, app.pane) {
-        (Mode::Edit(_), _) => "Tab/↑↓ next box · +/- 15 min in a time box · Alt+Enter new line · Enter/Esc done",
+        (Mode::Edit(_), _) => "Tab/↑↓ next box · +/- 5 min in a time box · Alt+Enter new line · Enter/Esc done",
         (Mode::Picker(_), _) => "type to search · ↑↓ choose · Enter pick · Esc close",
         (Mode::Number(_), _) => "Enter pick · type the rest of the number · ↑↓ choose · Esc close",
         (_, Pane::Buffer) => "j/k move · Enter assign to entry · a add task · t change · J/K reorder · d remove · Alt+2 log · ? help",
-        _ => "j/k entry · h/l day · a add · i edit · t task · number: buffer task · m who pays · d delete · u undo · y/p copy · ? help",
+        _ if app.anchor.is_some() => "j/k extend · t task · number: buffer task · m payer · w place · s comment · y copy · p paste · d delete · +/- 5 min · Esc end",
+        _ => "a add · i edit · t task · number: buffer task · Space record · +/- 5 min · v select · s comment · ] unfinished day · ? help",
     };
     let msg = match &app.msg {
         Some((s, true)) => s.as_str().red(),
@@ -173,25 +184,35 @@ fn log(f: &mut Frame, app: &App, area: Rect) {
     if let Some((from, to)) = app.badges.get(&app.day) {
         head.push(format!("  office {}–{}", hhmm(*from), to.map(hhmm).unwrap_or_default()).fg(DIM));
     }
+    if app.unfinished(app.day) {
+        head.push(format!("  {} missing", hours(app.missing(app.day))).red());
+    }
+    if app.anchor.is_some() {
+        head.push(format!("  {} selected", app.selection().len()).yellow().bold());
+    }
     f.render_widget(Line::from(head), title);
 
     if entries.is_empty() {
         f.render_widget("No entries, press a to add one".fg(DIM), table);
     }
+    let chosen = if app.anchor.is_some() { app.selection() } else { vec![] };
     let rows = entries.iter().map(|e| {
-        let (mark, color) = mark(e);
+        let (mark, color) = if app.recording(e.key) { (light(), Color::Red) } else { mark(e) };
+        let clash = !e.deleted && app.state.overlap(e.key, e.cur.date, e.cur.from, e.cur.to).is_some();
+        let time = format!("{}–{}", hhmm(e.cur.from), hhmm(e.cur.to));
         let task = if e.cur.kpld == 0 { "no task".red() } else { e.cur.kpld.to_string().fg(ACCENT) };
         let desc = e.cur.desc.replace('\n', " ");
         let desc = if desc.is_empty() { "…".fg(DIM) } else { desc.into() };
         let row = Row::new([
             Cell::from(mark.fg(color)),
-            Cell::from(format!("{}–{}", hhmm(e.cur.from), hhmm(e.cur.to))),
+            Cell::from(if clash { time.red() } else { time.into() }),
             Cell::from(hours(e.cur.minutes())).fg(DIM),
             Cell::from(task),
             Cell::from(e.cur.kitt.clone().unwrap_or_default()).fg(Color::Yellow),
             Cell::from(desc),
         ]);
-        if e.deleted { row.crossed_out().fg(DIM) } else { row }
+        let row = if e.deleted { row.crossed_out().fg(DIM) } else { row };
+        if chosen.contains(&e.key) { row.bg(Color::Indexed(24)) } else { row }
     });
     let code = entries.iter().map(|e| e.cur.kpld.to_string().len()).max().unwrap_or(0).max(7);
     let widths = [
@@ -209,6 +230,11 @@ fn log(f: &mut Frame, app: &App, area: Rect) {
     if let Some(e) = at.map(|i| entries[i]) {
         details(f, app, e, detail);
     }
+}
+
+/// The blinking light of a recorder.
+fn light() -> &'static str {
+    if Local::now().timestamp_subsec_millis() < 500 { "●" } else { " " }
 }
 
 fn mark(e: &Entry) -> (&'static str, Color) {
@@ -239,11 +265,12 @@ fn days(f: &mut Frame, app: &App, area: Rect) {
         if day == today {
             style = style.fg(ACCENT).bold();
         }
+        let number_style = if app.unfinished(day) { style.fg(Color::Red).bold() } else { style };
         let hours_style = if dirty { style.fg(Color::Yellow) } else { style.fg(Color::Green) };
         let sum = if total == 0 && !dirty { "·".into() } else { hours(total) };
         for (line, text, mut style) in [
             (0, day.format("%a").to_string(), style),
-            (1, day.format("%-d").to_string(), style),
+            (1, day.format("%-d").to_string(), number_style),
             (2, sum, hours_style),
         ] {
             if day == app.day {
@@ -266,7 +293,8 @@ fn details(f: &mut Frame, app: &App, e: &Entry, area: Rect) {
             app.state.task(e.cur.kpld).map_or("", |t| &t.name).replace('\n', " ").into(),
         ]));
     }
-    lines.push(match &e.error {
+    let clash = app.state.overlap(e.key, e.cur.date, e.cur.from, e.cur.to).filter(|_| !e.deleted);
+    lines.push(match e.error.clone().or(clash.map(overlaps)) {
         Some(err) => Line::from(format!("Attention: {err}").red()),
         None => {
             let payer = match e.cur.kitt.as_deref() {
@@ -303,9 +331,10 @@ fn details(f: &mut Frame, app: &App, e: &Entry, area: Rect) {
 fn picker(f: &mut Frame, app: &App, p: &Picker) {
     let area = popup(f, f.area().width * 4 / 5, f.area().height * 2 / 3);
     let [query, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
-    let title = match p.target {
-        Target::Entry(_) => " Task for this entry ",
-        Target::Slot(_) => " Task for this buffer slot ",
+    let title = match &p.target {
+        Target::Entries(keys) if keys.len() > 1 => format!(" Task for {} entries ", keys.len()),
+        Target::Entries(_) => " Task for this entry ".into(),
+        Target::Slot(_) => " Task for this buffer slot ".into(),
     };
     text_box(f, query, title, &p.query, true, false);
     let found = app.find_tasks(&p.query.text());
@@ -359,23 +388,26 @@ fn help(f: &mut Frame) {
         ("1, 11…  Ctrl+Alt+1…9", "assign the buffer task with that number"),
         ("Ctrl+Enter  F5  S", "send changes to the server"),
         ("r", "reload from the server"),
-        ("", ""),
         ("j k  g G", "move between entries"),
         ("h l  0 $", "previous / next day, first / last day"),
         ("H L  n", "previous / next month, today"),
-        ("a", "add an entry after the last one"),
+        ("a", "add an entry in the first gap, or after the last one"),
         ("i  Enter", "edit description and time"),
+        ("Space", "start or stop recording"),
+        ("+ -", "end 5 minutes later or earlier"),
+        ("[ ]", "previous / next day with less than 8 hours"),
         ("t", "search for a task"),
         ("Alt+1, then a", "add a task to the buffer"),
         ("m", "who pays: customer or us (А)"),
         ("w", "change place of work"),
-        ("y p", "copy and paste an entry"),
+        ("s", "put the task's comment at the start of the text"),
+        ("v", "select several entries for t 1-9 m w s y p d + -"),
+        ("y p", "copy, paste (same time if free)"),
         ("d  u", "delete, undo"),
-        ("", ""),
         ("+ ~ - !", "new, changed, deleted, needs attention"),
         ("q  Ctrl+Q", "quit, unsent entries are kept"),
     ];
-    let area = popup(f, 66, KEYS.len() as u16 + 2);
+    let area = popup(f, 76, KEYS.len() as u16 + 2);
     let rows = KEYS.iter().map(|(k, v)| Row::new([Cell::from(*k).fg(ACCENT), Cell::from(*v)]));
     let table = Table::new(rows, [Constraint::Length(21), Constraint::Min(20)]);
     f.render_widget(table.block(block(" Keys ", true)), area);

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{Datelike, Days, Local, Months, NaiveDate};
+use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveDateTime, Timelike, Weekday};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
@@ -30,6 +30,13 @@ pub const PLACES: [(&str, &str); 9] = [
     ("Я", "Інше"),
 ];
 
+/// One press of + or -, in minutes.
+const STEP: u16 = 5;
+/// Shorter gaps between the badge and the entries are not worth filling.
+const MIN_GAP: u16 = 15;
+/// Minutes to log on a working day.
+const WORKDAY: u32 = 8 * 60;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Buffer,
@@ -43,9 +50,9 @@ pub struct Edit {
     pub focus: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Target {
-    Entry(u64),
+    Entries(Vec<u64>),
     Slot(usize),
 }
 
@@ -57,7 +64,7 @@ pub struct Picker {
 
 /// Choosing a buffer task by number when the digits so far fit several.
 pub struct Number {
-    pub key: u64,
+    pub keys: Vec<u64>,
     pub digits: String,
     pub sel: usize,
     /// The edit that was open, to return to.
@@ -99,6 +106,8 @@ pub struct App {
     pub pane: Pane,
     pub day: NaiveDate,
     pub sel: Option<u64>,
+    /// Where `v` started a selection; it runs from here to `sel`.
+    pub anchor: Option<u64>,
     pub slot: usize,
     pub sync: Sync,
     pub user: String,
@@ -111,7 +120,7 @@ pub struct App {
     pub quit: bool,
     loaded: HashSet<NaiveDate>,
     undo: Vec<Vec<Entry>>,
-    yanked: Option<Fields>,
+    yanked: Vec<Fields>,
     search_at: Option<Instant>,
     hits: (String, Vec<u64>),
     save: bool,
@@ -130,6 +139,7 @@ impl App {
             pane: Pane::Log,
             day: Local::now().date_naive(),
             sel: None,
+            anchor: None,
             slot: 0,
             sync: Sync::Idle,
             user: String::new(),
@@ -141,7 +151,7 @@ impl App {
             quit: false,
             loaded: HashSet::new(),
             undo: vec![],
-            yanked: None,
+            yanked: vec![],
             search_at: None,
             hits: Default::default(),
             save: false,
@@ -183,7 +193,7 @@ impl App {
         // Nothing of the previous user may leak into this one.
         self.undo.clear();
         self.badges.clear();
-        self.yanked = None;
+        self.yanked.clear();
         self.select_first();
     }
 
@@ -204,6 +214,7 @@ impl App {
 
     /// Called on every turn of the main loop.
     pub fn tick(&mut self) {
+        self.record(Local::now().naive_local());
         if self.search_at.is_some_and(|t| Instant::now() >= t) {
             self.search_at = None;
             let q = match &self.mode {
@@ -229,7 +240,47 @@ impl App {
     }
 
     pub fn unsynced(&self) -> usize {
-        self.state.entries.iter().filter(|e| e.dirty()).count()
+        self.state.entries.iter().filter(|e| e.dirty() && !self.recording(e.key)).count()
+    }
+
+    pub fn recording(&self, key: u64) -> bool {
+        self.state.running.is_some_and(|r| r.0 == key)
+    }
+
+    /// Badge in and out; until now if still at work.
+    pub fn office(&self, day: NaiveDate) -> Option<(u16, u16)> {
+        let now = Local::now().naive_local();
+        let (from, to) = *self.badges.get(&day)?;
+        Some((from, to.or((day == now.date()).then(|| minute(now)))?))
+    }
+
+    /// Minutes still to log for a full day.
+    pub fn missing(&self, day: NaiveDate) -> u32 {
+        let list = self.day_entries(day);
+        WORKDAY.saturating_sub(list.iter().filter(|e| !e.deleted).map(|e| e.cur.minutes()).sum())
+    }
+
+    /// A working day up to today, in a month we have loaded, with less than
+    /// eight hours.
+    pub fn unfinished(&self, day: NaiveDate) -> bool {
+        !matches!(day.weekday(), Weekday::Sat | Weekday::Sun)
+            && day <= Local::now().date_naive()
+            && self.loaded.contains(&first_day(day))
+            && self.missing(day) > 0
+    }
+
+    fn next_unfinished(&mut self, forward: bool) {
+        let mut days = first_day(self.day).iter_days().take_while(|d| same_month(*d, self.day));
+        let found = if forward {
+            days.find(|d| *d > self.day && self.unfinished(*d))
+        } else {
+            days.filter(|d| *d < self.day && self.unfinished(*d)).last()
+        };
+        match found {
+            Some(d) => self.go_to(d),
+            None if forward => self.say("No unfinished days later this month"),
+            None => self.say("No unfinished days earlier this month"),
+        }
     }
 
     pub fn day_entries(&self, day: NaiveDate) -> Vec<&Entry> {
@@ -248,7 +299,17 @@ impl App {
         v
     }
 
+    /// The selected range of the day; just the current entry without `v`.
+    pub fn selection(&self) -> Vec<u64> {
+        let keys: Vec<u64> = self.day_entries(self.day).iter().map(|e| e.key).collect();
+        let at = |k: Option<u64>| keys.iter().position(|x| Some(*x) == k);
+        let Some(to) = at(self.sel) else { return vec![] };
+        let from = at(self.anchor).unwrap_or(to);
+        keys[from.min(to)..=from.max(to)].to_vec()
+    }
+
     fn select_first(&mut self) {
+        self.anchor = None;
         self.sel = self.day_entries(self.day).first().map(|e| e.key);
     }
 
@@ -397,8 +458,11 @@ impl App {
             return;
         }
         self.mode = Mode::Normal;
-        let left: BTreeSet<_> =
-            self.state.entries.iter().filter(|e| e.dirty()).map(|e| first_day(e.cur.date)).collect();
+        let dirty = self.state.entries.iter().filter(|e| e.dirty() && !self.recording(e.key));
+        let left: BTreeSet<_> = dirty.map(|e| first_day(e.cur.date)).collect();
+        if left.is_empty() && self.state.running.is_some() {
+            return self.say("The rest is SYNC-ed; the recording goes once Space stops it");
+        }
         if left.is_empty() {
             return self.say("Everything is already SYNC-ed");
         }
@@ -413,12 +477,29 @@ impl App {
         let Sync::Pull { skip, .. } = std::mem::replace(&mut self.sync, Sync::Idle) else { return };
         let mut held = skip.len();
         let mut ops = vec![];
-        for e in self.state.entries.iter_mut().filter(|e| e.dirty() && !skip.contains(&e.key)) {
+        let overlaps: HashMap<u64, String> = self
+            .state
+            .entries
+            .iter()
+            .filter(|e| !e.deleted)
+            .filter_map(|e| {
+                let f = &e.cur;
+                Some((e.key, overlaps(self.state.overlap(e.key, f.date, f.from, f.to)?)))
+            })
+            .collect();
+        let running = self.state.running.map(|r| r.0);
+        let send = |e: &&mut Entry| e.dirty() && !skip.contains(&e.key) && running != Some(e.key);
+        for e in self.state.entries.iter_mut().filter(send) {
             e.error = None;
             let kind = match (e.status(), &e.base) {
                 (Status::Deleted, Some((id, _))) => OpKind::Delete(*id),
                 _ if e.cur.kpld == 0 => {
                     e.error = Some("no task yet, press t to pick one".into());
+                    held += 1;
+                    continue;
+                }
+                _ if overlaps.contains_key(&e.key) => {
+                    e.error = overlaps.get(&e.key).cloned();
                     held += 1;
                     continue;
                 }
@@ -498,24 +579,181 @@ impl App {
         None
     }
 
-    fn insert(&mut self, mut f: Fields) {
-        if !self.change() {
-            return;
+    /// The entries a command works on, without those marked for deletion.
+    fn targets(&mut self) -> Option<Vec<u64>> {
+        let mut keys = self.selection();
+        if keys.len() < 2 {
+            return self.selected().map(|k| vec![k]);
         }
-        let len = f.to.saturating_sub(f.from).max(1);
-        let last = self.day_entries(self.day).iter().filter(|e| !e.deleted).map(|e| e.cur.to).max();
-        let start = last.or(self.badges.get(&self.day).map(|b| b.0)).unwrap_or(9 * 60);
-        f.date = self.day;
-        f.from = start.min(1439 - 1);
-        f.to = (f.from + len).min(1439);
-        self.sel = Some(self.state.add(None, f));
-        self.pane = Pane::Log;
+        keys.retain(|k| self.state.get(*k).is_some_and(|e| !e.deleted));
+        if keys.is_empty() {
+            self.say("These entries are marked for deletion, d brings one back");
+            return None;
+        }
+        Some(keys)
     }
 
-    fn assign(&mut self, key: u64, t: &Task) {
+    /// Add an entry in the first gap of the office time, no longer than the day
+    /// still needs. Without a gap or a need, add an hour after the last entry.
+    fn add_entry(&mut self) {
+        let office = self.office(self.day);
+        let gaps = office.map(|(from, to)| self.state.gaps(self.day, from, to)).unwrap_or_default();
+        let place = self.state.last_place.clone();
+        let mut f = Fields { place, to: 60, ..Default::default() };
+        let missing = self.missing(self.day) as u16;
+        if missing > 0 && let Some((from, to)) = gaps.into_iter().find(|(a, b)| b - a >= MIN_GAP) {
+            (f.from, f.to) = (from, to.min(from + missing));
+        }
+        self.insert(vec![f]);
+    }
+
+    /// Add copies to this day: at their own time if it is free, else after the
+    /// last entry.
+    fn insert(&mut self, fields: Vec<Fields>) {
         if !self.change() {
             return;
         }
+        let (count, mut added) = (fields.len(), 0);
+        let same_time = |f: &Fields| f.from > 0 || f.date != NaiveDate::default();
+        for mut f in fields {
+            let len = f.to.saturating_sub(f.from).max(1);
+            if !same_time(&f) || self.state.overlap(0, self.day, f.from, f.to).is_some() {
+                let last = self.day_entries(self.day).iter().filter(|e| !e.deleted).map(|e| e.cur.to).max();
+                f.from = last.or(self.badges.get(&self.day).map(|b| b.0)).unwrap_or(9 * 60);
+                f.to = (f.from + len).min(1439);
+                let recorded = self.state.running.and_then(|r| self.state.get(r.0)).map(|e| e.cur.date);
+                if f.from >= f.to || recorded == Some(self.day) {
+                    continue;
+                }
+            }
+            f.date = self.day;
+            self.sel = Some(self.state.add(None, f));
+            added += 1;
+        }
+        self.anchor = None;
+        self.pane = Pane::Log;
+        if added < count {
+            self.fail(format!("No free time for {}", entries_n(count - added)));
+        } else if count > 1 {
+            self.say(format!("Added {}", entries_n(count)));
+        }
+    }
+
+    /// Move the end of the chosen entries, up to the next entry at most.
+    fn move_end(&mut self, later: bool) {
+        let Some(keys) = self.targets() else { return };
+        let mut new = vec![];
+        for key in &keys {
+            let Some(f) = self.state.get(*key).map(|e| e.cur.clone()) else { continue };
+            if self.recording(*key) {
+                continue;
+            }
+            let mut to = if later { (f.to + STEP).min(1439) } else { f.to.saturating_sub(STEP) };
+            if later && let Some(e) = self.state.overlap(*key, f.date, f.from, to) {
+                to = e.cur.from;
+            }
+            if to > f.from && (to > f.to) == later && to != f.to {
+                new.push((*key, f.from, to));
+            }
+        }
+        if new.is_empty() {
+            return self.say(if later { "No free time after it" } else { "Cannot be shorter" });
+        }
+        if !self.change() {
+            return;
+        }
+        self.say(match new[..] {
+            [(_, from, to)] => format!("{}–{}", hhmm(from), hhmm(to)),
+            _ => format!("{} {STEP} min{}", if later { "+" } else { "-" }, on_n(new.len())),
+        });
+        for (key, _, to) in new {
+            if let Some(e) = self.state.get(key) {
+                e.cur.to = to;
+                e.error = None;
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- recording
+
+    /// Start an entry now, or end the one being recorded.
+    fn toggle_record(&mut self, now: NaiveDateTime) {
+        self.record(now);
+        if let Some((key, _)) = self.state.running.take() {
+            self.save = true;
+            let times = self.state.get(key).map(|e| (e.cur.from, e.cur.to)).unwrap_or_default();
+            self.keep_recorded(key, times.1);
+            return self.say(format!("Recorded {}–{}", hhmm(times.0), hhmm(times.1)));
+        }
+        let (date, from) = (now.date(), minute(now));
+        if from >= 1439 {
+            return self.say("Almost midnight, start again in a minute");
+        }
+        if let Some(e) = self.state.overlap(0, date, from, from + 1) {
+            let text = overlaps(e);
+            return self.fail(format!("Cannot record now: {text}"));
+        }
+        if !self.change() {
+            return;
+        }
+        self.go_to(date);
+        let place = self.state.last_place.clone();
+        let key = self.state.add(None, Fields { date, from, to: from + 1, place, ..Default::default() });
+        self.state.running = Some((key, now.second()));
+        self.sel = Some(key);
+        self.pane = Pane::Log;
+        self.say("Recording, Space stops it");
+    }
+
+    /// Undoing an edit made during the recording must not shorten it.
+    fn keep_recorded(&mut self, key: u64, to: u16) {
+        for e in self.undo.iter_mut().flatten().filter(|e| e.key == key) {
+            e.cur.to = to;
+        }
+    }
+
+    /// Let the recorded entry grow until now. It ends by itself where the next
+    /// entry starts. If the day changed while the app was closed, it keeps the
+    /// last time the app was open.
+    fn record(&mut self, now: NaiveDateTime) {
+        let Some((key, _)) = self.state.running else { return };
+        let Some(f) = self.state.get(key).map(|e| e.cur.clone()) else {
+            self.state.running = None;
+            self.save = true;
+            return;
+        };
+        let mut to = minute(now).max(f.from + 1);
+        let mut stop = f.date != now.date();
+        if stop {
+            to = f.to;
+        } else if let Some(e) = self.state.overlap(key, f.date, f.from, to) {
+            to = if e.cur.from > f.from { e.cur.from } else { f.to };
+            stop = true;
+        }
+        if stop {
+            self.state.running = None;
+            self.keep_recorded(key, to);
+            self.fail(format!("Recording stopped at {}", hhmm(to)));
+        }
+        if to != f.to || stop {
+            self.save = true;
+            if let Some(e) = self.state.get(key) {
+                e.cur.to = to;
+            }
+        }
+    }
+
+    fn assign(&mut self, keys: &[u64], t: &Task) {
+        if !self.change() {
+            return;
+        }
+        for key in keys {
+            self.assign_one(*key, t);
+        }
+        self.say(format!("Task {}{}", t.code(), on_n(keys.len())));
+    }
+
+    fn assign_one(&mut self, key: u64, t: &Task) {
         let was = self.state.get(key).map_or(0, |e| e.cur.kpld);
         let text = match &self.mode {
             // An open description box holds newer text than the entry.
@@ -540,15 +778,14 @@ impl App {
         {
             ed.boxes[0] = TextInput::new(&desc);
         }
-        self.say(format!("Task {}", t.code()));
     }
 
     fn assign_slot(&mut self, n: usize) {
         let Some(t) = self.state.buffer.get(n).cloned().flatten() else {
             return self.say(format!("Buffer slot {} is empty, Alt+1 and t fill it", n + 1));
         };
-        if let Some(key) = self.selected() {
-            self.assign(key, &t);
+        if let Some(keys) = self.targets() {
+            self.assign(&keys, &t);
         }
     }
 
@@ -559,12 +796,12 @@ impl App {
             let n = self.state.numbered(&d.to_string()).first().map_or(d - 1, |x| x.0);
             return self.assign_slot(n);
         }
-        let Some(key) = self.selected() else { return };
+        let Some(keys) = self.targets() else { return };
         let back = match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Edit(e) => Some(e),
             _ => None,
         };
-        self.mode = Mode::Number(Number { key, digits: d.to_string(), sel: 0, back });
+        self.mode = Mode::Number(Number { keys, digits: d.to_string(), sel: 0, back });
     }
 
     /// Close the number box, returning to the edit it was opened from.
@@ -609,9 +846,9 @@ impl App {
             _ => return,
         }
         if let Some(t) = pick {
-            let key = n.key;
+            let keys = std::mem::take(&mut n.keys);
             self.close_number();
-            self.assign(key, &t);
+            self.assign(&keys, &t);
         }
     }
 
@@ -654,6 +891,19 @@ impl App {
                 return false;
             }
         };
+        // The end of a recorded entry is not the user's to set.
+        let running = self.state.running.is_some_and(|r| r.0 == key);
+        let old = self.state.get(key).map(|e| (e.cur.date, e.cur.from, e.cur.to));
+        let to = old.filter(|o| running && o.2 > from).map_or(to, |o| o.2);
+        if let Some((date, f, t)) = old
+            && (f, t) != (from, to)
+            && let Some(e) = self.state.overlap(key, date, from, to)
+        {
+            ed.focus = if e.cur.from > from { 2 } else { 1 };
+            let text = overlaps(e);
+            self.fail(format!("This {text}"));
+            return false;
+        }
         self.mode = Mode::Normal;
         self.msg = None;
         let Some(mut f) = self.state.get(key).map(|e| e.cur.clone()) else {
@@ -730,6 +980,7 @@ impl App {
                 match (k.code, ch) {
                     (_, 'q') if !ctrl => self.quit = true,
                     (_, '?') => self.mode = Mode::Help,
+                    (_, ' ') => self.toggle_record(Local::now().naive_local()),
                     (_, 'S') => self.start_sync(),
                     (_, 'r') if !ctrl => self.refresh(),
                     _ if self.pane == Pane::Buffer => self.key_buffer(k, ch, digit),
@@ -801,7 +1052,7 @@ impl App {
             }
             KeyCode::Char(c @ ('+' | '=' | '-')) if e.focus > 0 => {
                 if let Some(t) = parse_time(&input.text()) {
-                    let t = if c == '-' { t.saturating_sub(15) } else { (t + 15).min(1439) };
+                    let t = if c == '-' { t.saturating_sub(STEP) } else { (t + STEP).min(1439) };
                     *input = TextInput::new(&hhmm(t));
                     input.replace = true;
                 }
@@ -814,7 +1065,7 @@ impl App {
 
     fn key_picker(&mut self, k: KeyEvent, ctrl: Option<char>) {
         let Mode::Picker(p) = &self.mode else { return };
-        let (target, sel, query) = (p.target, p.sel, p.query.text());
+        let (target, sel, query) = (p.target.clone(), p.sel, p.query.text());
         let list = self.find_tasks(&query);
         let count = list.len();
         let picked = list.get(sel).map(|t| (*t).clone());
@@ -829,7 +1080,7 @@ impl App {
                 let Some(t) = picked else { return };
                 self.mode = Mode::Normal;
                 match target {
-                    Target::Entry(key) => self.assign(key, &t),
+                    Target::Entries(keys) => self.assign(&keys, &t),
                     Target::Slot(n) => self.put_in_slot(n, t),
                 }
             }
@@ -908,7 +1159,22 @@ impl App {
         let at = keys.iter().position(|k| Some(*k) == self.sel).unwrap_or(0);
         let pick = |i: usize| keys.get(i.min(keys.len().saturating_sub(1))).copied();
         let (first, last) = (first_day(self.day), last_day(self.day));
+        if self.anchor.is_some() {
+            match (k.code, ch) {
+                (KeyCode::Esc, _) | (_, 'v') => return self.anchor = None,
+                (KeyCode::Down | KeyCode::Up, _) | (_, 'j' | 'k' | 'g' | 'G') => {}
+                (_, 't' | 'm' | 'w' | 's' | 'u' | '1'..='9' | 'y' | 'p' | 'd' | 'x' | '+' | '=' | '-') => {}
+                (KeyCode::Delete, _) => {}
+                _ => return self.say("Selection: t 1-9 m w s y p d + - work on all of it, Esc ends it"),
+            }
+        }
         match (k.code, ch) {
+            (_, 'v') if self.sel.is_some() => self.anchor = self.sel,
+            (_, 's') => self.add_comment(),
+            (_, '+' | '=') => self.move_end(true),
+            (_, '-') => self.move_end(false),
+            (_, ']') => self.next_unfinished(true),
+            (_, '[') => self.next_unfinished(false),
             (KeyCode::Down, _) | (_, 'j') => self.sel = pick(at + 1),
             (KeyCode::Up, _) | (_, 'k') => self.sel = pick(at.saturating_sub(1)),
             (_, 'g') => self.sel = pick(0),
@@ -920,27 +1186,25 @@ impl App {
             (KeyCode::PageUp, _) | (_, 'H') => self.go_to(self.day - Months::new(1)),
             (KeyCode::PageDown, _) | (_, 'L') => self.go_to(self.day + Months::new(1)),
             (_, 'n') => self.go_to(Local::now().date_naive()),
-            (_, 'a') => {
-                let place = self.state.last_place.clone();
-                self.insert(Fields { to: 60, place, ..Default::default() });
-            }
+            (_, 'a') => self.add_entry(),
             (_, 'i') | (KeyCode::Enter, _) => self.open_edit(),
             (_, 't') => {
-                if let Some(key) = self.selected() {
-                    self.pick(Target::Entry(key));
+                if let Some(keys) = self.targets() {
+                    self.pick(Target::Entries(keys));
                 }
             }
             (_, 'd' | 'x') | (KeyCode::Delete, _) => self.delete(),
             (_, 'y') => {
-                if let Some(key) = self.selected() {
-                    self.yanked = self.state.get(key).map(|e| e.cur.clone());
-                    self.say("Copied, p pastes it on any day");
+                if let Some(keys) = self.targets() {
+                    let list = self.day_entries(self.day);
+                    self.yanked =
+                        list.iter().filter(|e| keys.contains(&e.key)).map(|e| e.cur.clone()).collect();
+                    self.anchor = None;
+                    self.say(format!("Copied, p pastes on any day{}", on_n(keys.len())));
                 }
             }
-            (_, 'p') => match self.yanked.clone() {
-                Some(f) => self.insert(f),
-                None => self.say("Nothing copied yet, y copies the entry"),
-            },
+            (_, 'p') if self.yanked.is_empty() => self.say("Nothing copied yet, y copies the entry"),
+            (_, 'p') => self.insert(self.yanked.clone()),
             (_, 'w') => self.next_place(),
             (_, 'm') => self.toggle_payer(),
             (_, 'u') => match (self.syncing(), self.undo.pop()) {
@@ -961,57 +1225,144 @@ impl App {
         }
     }
 
+    /// Delete the chosen entries. If all are marked for deletion already,
+    /// bring them back instead.
     fn delete(&mut self) {
-        let Some(key) = self.sel else { return };
-        if !self.change() {
+        let keys = self.selection();
+        if keys.is_empty() || !self.change() {
+            return;
+        }
+        self.anchor = None;
+        let restore = keys.iter().all(|k| self.state.get(*k).is_some_and(|e| e.deleted));
+        if restore {
+            let mut taken = 0;
+            for key in &keys {
+                let Some(f) = self.state.get(*key).map(|e| e.cur.clone()) else { continue };
+                let free = self.state.overlap(*key, f.date, f.from, f.to).is_none();
+                match self.state.get(*key) {
+                    Some(e) if free => (e.deleted, e.error) = (false, None),
+                    _ => taken += 1,
+                }
+            }
+            if taken > 0 {
+                self.fail(format!("The time of {} is taken now", entries_n(taken)));
+            }
             return;
         }
         let list: Vec<u64> = self.day_entries(self.day).iter().map(|e| e.key).collect();
-        let at = list.iter().position(|k| *k == key).unwrap_or(0);
-        let Some(e) = self.state.get(key) else { return };
-        if e.base.is_some() {
-            // Sent entries stay visible until the deletion is synced.
-            e.deleted = !e.deleted;
+        // Sent entries stay visible until the deletion is synced.
+        self.state.entries.retain(|e| e.base.is_some() || !keys.contains(&e.key));
+        for e in self.state.entries.iter_mut().filter(|e| keys.contains(&e.key)) {
+            e.deleted = true;
             e.error = None;
-        } else {
-            self.state.entries.retain(|e| e.key != key);
-            self.sel = list.get(at + 1).or(at.checked_sub(1).and_then(|i| list.get(i))).copied();
-            self.say("Deleted, u brings it back");
         }
+        let at = list.iter().position(|k| Some(*k) == self.sel).unwrap_or(0);
+        let left = |k: &&u64| self.state.entries.iter().any(|e| e.key == **k);
+        self.sel = list[at..].iter().find(left).or(list[..at].iter().rfind(left)).copied();
+        self.say(format!("Deleted, u brings it back{}", on_n(keys.len())));
     }
 
-    /// Switch between the customer paying and our side paying.
+    /// Switch between the customer paying and our side paying. A mixed
+    /// selection becomes ours first.
     fn toggle_payer(&mut self) {
-        let Some(key) = self.selected() else { return };
+        let Some(keys) = self.targets() else { return };
         let in_tasks = self.state.tasks.iter().any(|t| t.kitt.is_some());
-        let supported = self.state.get(key).is_some_and(|e| match &e.base {
+        let chosen = || self.state.entries.iter().filter(|e| keys.contains(&e.key));
+        let supported = chosen().all(|e| match &e.base {
             Some((_, b)) => b.kitt.is_some(),
             None => in_tasks,
         });
         if !supported {
             return self.fail("The server does not report the pricing type (KITT) yet".into());
         }
+        let ours = chosen().all(|e| e.cur.kitt.as_deref() == Some(WE_PAY));
         if !self.change() {
             return;
         }
-        let Some(e) = self.state.get(key) else { return };
-        let ours = e.cur.kitt.as_deref() == Some(WE_PAY);
-        e.cur.kitt = Some(if ours { "" } else { WE_PAY }.into());
-        e.error = None;
-        self.say(if ours { "Customer pays" } else { "We pay" });
+        for e in self.state.entries.iter_mut().filter(|e| keys.contains(&e.key)) {
+            e.cur.kitt = Some(if ours { "" } else { WE_PAY }.into());
+            e.error = None;
+        }
+        self.say(format!("{}{}", if ours { "Customer pays" } else { "We pay" }, on_n(keys.len())));
     }
 
+    /// The place after the current entry's, for the whole selection.
     fn next_place(&mut self) {
-        let Some(key) = self.selected() else { return };
+        let Some(keys) = self.targets() else { return };
+        let Some(now) = self.sel.and_then(|k| self.state.get(k)).map(|e| e.cur.place.clone()) else { return };
         if !self.change() {
             return;
         }
-        let Some(e) = self.state.get(key) else { return };
-        let i = PLACES.iter().position(|p| p.0 == e.cur.place).map_or(0, |i| (i + 1) % PLACES.len());
-        e.cur.place = PLACES[i].0.into();
+        let i = PLACES.iter().position(|p| p.0 == now).map_or(0, |i| (i + 1) % PLACES.len());
+        for e in self.state.entries.iter_mut().filter(|e| keys.contains(&e.key)) {
+            e.cur.place = PLACES[i].0.into();
+        }
         self.state.last_place = PLACES[i].0.into();
-        self.say(format!("Place of work: {}", PLACES[i].1));
+        self.say(format!("Place of work: {}{}", PLACES[i].1, on_n(keys.len())));
     }
+
+    /// Put the comment of each entry's task at the beginning of its description.
+    fn add_comment(&mut self) {
+        let Some(keys) = self.targets() else { return };
+        let (mut new, mut same, mut failed) = (vec![], 0, vec![]);
+        let mut unknown = BTreeSet::new();
+        for key in &keys {
+            let Some(cur) = self.state.get(*key).map(|e| e.cur.clone()) else { continue };
+            let result = match self.state.task(cur.kpld) {
+                _ if cur.kpld == 0 => Err("no task yet"),
+                None => {
+                    unknown.insert(cur.kpld);
+                    Err("the task is not loaded")
+                }
+                Some(t) => prepend_comment(&t.comment, &cur.desc),
+            };
+            match result {
+                Ok(Some(desc)) => new.push((*key, desc)),
+                Ok(None) => same += 1,
+                Err(why) => failed.push(format!("{} {why}", hhmm(cur.from))),
+            }
+        }
+        if !new.is_empty() && !self.change() {
+            return;
+        }
+        let mut parts = vec![];
+        if !new.is_empty() {
+            parts.push(format!("Comment put at the beginning of {}", entries_n(new.len())));
+        }
+        if same > 0 {
+            parts.push(format!("{} had it already", entries_n(same)));
+        }
+        let bad = !failed.is_empty();
+        parts.extend(failed);
+        for (key, desc) in new {
+            if let Some(e) = self.state.get(key) {
+                e.cur.desc = desc;
+                e.error = None;
+            }
+        }
+        if self.online && !unknown.is_empty() {
+            // Closed tasks are not in the list, but can be found by code.
+            for kpld in unknown {
+                self.send(Req::Search(kpld.to_string()));
+            }
+            parts.push("looking it up, press s again in a moment".into());
+        }
+        self.msg = Some((parts.join(" · "), bad));
+    }
+}
+
+/// Minutes since midnight, up to 23:59.
+fn minute(now: NaiveDateTime) -> u16 {
+    (now.hour() * 60 + now.minute()) as u16
+}
+
+pub fn overlaps(e: &Entry) -> String {
+    format!("overlaps the entry at {}–{}", hhmm(e.cur.from), hhmm(e.cur.to))
+}
+
+/// " · 3 entries" for a message about several.
+fn on_n(n: usize) -> String {
+    if n > 1 { format!(" · {}", entries_n(n)) } else { String::new() }
 }
 
 fn too_long(desc: &str) -> String {
@@ -1068,6 +1419,203 @@ mod tests {
     }
 
     #[test]
+    fn commands_work_on_a_selection() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, PathBuf::new(), String::new(), None);
+        app.mode = Mode::Normal;
+        let task = |kpld, comment: &str| Task {
+            kpld,
+            comment: comment.into(),
+            kitt: Some(String::new()),
+            ..Default::default()
+        };
+        app.state.learn(&[task(1, "one ;"), task(2, "two ;")]);
+        app.put_in_slot(0, task(1, "one ;"));
+        for i in 0..4u16 {
+            let (from, to, desc) = (60 * i, 60 * i + 60, format!("d{i}"));
+            let f = Fields { date: app.day, from, to, kpld: 2, desc, kitt: Some("".into()), ..Default::default() };
+            app.state.add(Some((i.into(), f.clone())), f);
+        }
+        app.select_first();
+        let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.on_key(KeyCode::Char(c).into()));
+        let all = |app: &App, get: fn(&Fields) -> String| -> Vec<String> {
+            app.day_entries(app.day).iter().map(|e| get(&e.cur)).collect()
+        };
+
+        // The two in the middle, selected upwards.
+        press(&mut app, "jjvk");
+        assert_eq!(app.selection().len(), 2);
+        press(&mut app, "wms");
+        assert_eq!(all(&app, |f| f.place.clone()), ["", "Д", "Д", ""]);
+        assert_eq!(all(&app, |f| f.kitt.clone().unwrap()), ["", WE_PAY, WE_PAY, ""]);
+        assert_eq!(all(&app, |f| f.desc.clone()), ["d0", "two ; d1", "two ; d2", "d3"]);
+        press(&mut app, "s1");
+        assert_eq!(all(&app, |f| f.kpld.to_string()), ["2", "1", "1", "2"]);
+        assert_eq!(all(&app, |f| f.desc.clone()), ["d0", "two ; d1", "two ; d2", "d3"]);
+        // One undo takes back the whole step, and i does nothing here.
+        press(&mut app, "ui");
+        assert_eq!(all(&app, |f| f.kpld.to_string()), ["2"; 4]);
+        assert!(app.state.entries.iter().all(|e| !e.deleted));
+
+        // Through the picker.
+        press(&mut app, "t");
+        press(&mut app, "one");
+        app.on_key(KeyCode::Enter.into());
+        assert_eq!(all(&app, |f| f.kpld.to_string()), ["2", "1", "1", "2"]);
+
+        // Without a selection, only the current entry.
+        app.on_key(KeyCode::Esc.into());
+        press(&mut app, "gs");
+        assert_eq!(all(&app, |f| f.desc.clone()), ["two ; d0", "two ; d1", "two ; d2", "d3"]);
+    }
+
+    fn app_with(times: &[(u16, u16)]) -> App {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, PathBuf::new(), String::new(), None);
+        app.mode = Mode::Normal;
+        // A past day, so that the clock does not matter.
+        app.day = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        for (i, (from, to)) in times.iter().enumerate() {
+            let f = Fields { date: app.day, from: *from, to: *to, kpld: 1, ..Default::default() };
+            app.state.add(Some((i as u64, f.clone())), f);
+        }
+        app.select_first();
+        app
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        keys.chars().for_each(|c| app.on_key(KeyCode::Char(c).into()));
+    }
+
+    fn times(app: &App) -> Vec<(u16, u16)> {
+        let list = app.day_entries(app.day);
+        list.iter().filter(|e| !e.deleted).map(|e| (e.cur.from, e.cur.to)).collect()
+    }
+
+    #[test]
+    fn missing_time_is_found_and_filled() {
+        let mut app = app_with(&[(540, 600), (720, 780)]);
+        let day = app.day;
+        app.badges.insert(day, (527, Some(1082)));
+        assert_eq!(app.missing(day), 360);
+        assert!(!app.unfinished(day), "the month is not loaded yet");
+        app.loaded.insert(first_day(day));
+        assert!(app.unfinished(day));
+        assert!(!app.unfinished(day + Days::new(4)), "Saturday");
+        press(&mut app, "aa");
+        assert_eq!(times(&app), [(540, 600), (600, 720), (720, 780), (780, 1020)]);
+        assert!(!app.unfinished(day));
+        // Eight hours are there: an hour after the last entry.
+        press(&mut app, "a");
+        assert_eq!(times(&app).last(), Some(&(1020, 1080)));
+
+        // Tuesday is done; Friday is followed by Monday.
+        press(&mut app, "[");
+        assert_eq!(app.day, day - Days::new(1));
+        press(&mut app, "]");
+        assert_eq!(app.day, day + Days::new(1));
+        press(&mut app, "]]]");
+        assert_eq!(app.day, day + Days::new(6));
+    }
+
+    #[test]
+    fn entries_cannot_overlap() {
+        let mut app = app_with(&[(540, 600), (607, 660)]);
+        press(&mut app, "+++");
+        assert_eq!(times(&app), [(540, 607), (607, 660)]);
+        press(&mut app, "-");
+        assert_eq!(times(&app)[0], (540, 602));
+
+        // The edit stays open until the time is free.
+        press(&mut app, "i");
+        app.on_key(KeyCode::BackTab.into());
+        press(&mut app, "1030");
+        app.on_key(KeyCode::Enter.into());
+        assert!(matches!(app.mode, Mode::Edit(_)));
+        press(&mut app, "");
+        app.on_key(KeyCode::Tab.into());
+        app.on_key(KeyCode::BackTab.into());
+        press(&mut app, "1005");
+        app.on_key(KeyCode::Enter.into());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(times(&app)[0], (540, 605));
+
+        // One that came from the server is held back, not sent.
+        let f = Fields { date: app.day, from: 650, to: 700, kpld: 1, ..Default::default() };
+        let key = app.state.add(None, f);
+        app.sync = Sync::Pull { left: BTreeSet::new(), skip: HashSet::new() };
+        app.push();
+        assert!(app.state.get(key).unwrap().error.as_ref().unwrap().contains("overlaps"));
+        assert!(matches!(app.sync, Sync::Push { left: 1, held: 1, .. }));
+    }
+
+    #[test]
+    fn several_entries_copy_paste_and_delete() {
+        let mut app = app_with(&[(540, 600), (660, 720), (800, 830)]);
+        let day = app.day;
+        press(&mut app, "vjy");
+        assert!(app.anchor.is_none());
+        // Another day keeps the times, a taken time goes after the last entry.
+        press(&mut app, "lp");
+        assert_eq!(times(&app), [(540, 600), (660, 720)]);
+        press(&mut app, "p");
+        assert_eq!(times(&app), [(540, 600), (660, 720), (720, 780), (780, 840)]);
+        press(&mut app, "u");
+        assert_eq!(times(&app).len(), 2);
+        press(&mut app, "gvGd");
+        assert!(times(&app).is_empty() && app.sel.is_none());
+
+        press(&mut app, "hvjd");
+        assert_eq!((app.day, times(&app)), (day, vec![(800, 830)]));
+        assert_eq!(app.state.entries.len(), 3);
+        press(&mut app, "gvjd");
+        assert_eq!(times(&app).len(), 3);
+    }
+
+    #[test]
+    fn recording_grows_and_stops() {
+        let mut app = app_with(&[(600, 660)]);
+        let day = app.day;
+        let at = |h, m, s| day.and_hms_opt(h, m, s).unwrap();
+        app.toggle_record(at(10, 30, 0));
+        assert!(app.state.running.is_none(), "10:00-11:00 is taken");
+        app.toggle_record(at(9, 0, 20));
+        let key = app.state.running.unwrap().0;
+        assert_eq!(times(&app)[0], (540, 541));
+        assert_eq!(app.unsynced(), 0);
+        app.record(at(9, 25, 0));
+        assert_eq!(times(&app)[0], (540, 565));
+        app.toggle_record(at(9, 30, 0));
+        assert_eq!((times(&app)[0], app.state.running), ((540, 570), None));
+        assert_eq!(app.unsynced(), 1);
+
+        // Undoing a change made meanwhile keeps the recorded time.
+        app.toggle_record(at(9, 30, 0));
+        press(&mut app, "w");
+        app.toggle_record(at(9, 35, 0));
+        press(&mut app, "u");
+        assert_eq!(times(&app)[1], (570, 575));
+
+        // Ends where the next entry starts.
+        app.toggle_record(at(9, 40, 0));
+        app.record(at(10, 5, 0));
+        assert_eq!((times(&app)[2], app.state.running), ((580, 600), None));
+
+        // Left on overnight with the app closed: keeps the last known time.
+        app.toggle_record(at(17, 0, 0));
+        app.record(at(17, 45, 0));
+        app.record(at(9, 0, 0) + chrono::TimeDelta::days(1));
+        assert_eq!((times(&app).last(), app.state.running), (Some(&(1020, 1065)), None));
+
+        // Deleting it ends the recording.
+        app.toggle_record(at(20, 0, 0));
+        press(&mut app, "d");
+        app.record(at(20, 1, 0));
+        assert!(app.state.running.is_none());
+        assert_ne!(app.sel, Some(key));
+    }
+
+    #[test]
     fn only_new_records_get_the_task_comment() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(tx, PathBuf::new(), String::new(), None);
@@ -1076,8 +1624,7 @@ mod tests {
         let sent = Fields { desc: "зробив".into(), kpld: 3, ..Default::default() };
         let new = app.state.add(None, Fields::default());
         let old = app.state.add(Some((1, sent.clone())), sent);
-        app.assign(new, &t);
-        app.assign(old, &t);
+        app.assign(&[new, old], &t);
         let e = app.state.get(new).unwrap();
         assert_eq!((e.cur.kpld, e.cur.desc.as_str()), (7, "link/7 ;"));
         let e = app.state.get(old).unwrap();

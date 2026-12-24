@@ -5,9 +5,11 @@ use std::{
     fs, io,
     io::Write,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use chrono::{Datelike, NaiveDate};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// Buffer slots always shown; the buffer grows past them as needed.
@@ -19,6 +21,47 @@ pub const DESC_MAX: usize = 254;
 /// Length as the server counts it, in UTF-16 units.
 pub fn desc_len(s: &str) -> usize {
     s.trim().encode_utf16().count()
+}
+
+/// The line that marks an answer to a support ticket, up to its semicolon:
+/// "Відповідь на Online-звернення https://… ;"
+static REPLY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Відповідь\s+на\s+(?:online|онлайн)[\s-]*звернення\s*[^\s;]+\s*;").expect("valid pattern")
+});
+
+/// Put a task's comment at the beginning of a description: all of it if that
+/// fits, else only its reply line, else that line instead of the one already
+/// there. Text that is there but further on moves to the beginning.
+/// `None` if the description begins with it already.
+pub fn prepend_comment(comment: &str, desc: &str) -> Result<Option<String>, &'static str> {
+    let (comment, desc) = (comment.trim(), desc.trim());
+    if comment.is_empty() {
+        return Err("the task has no comment");
+    }
+    // `text`, then the description without what stood at `cut`.
+    let begin = |text: &str, cut: std::ops::Range<usize>| {
+        let (before, after) = (desc[..cut.start].trim_end(), desc[cut.end..].trim_start());
+        let parts = [text, before, after];
+        let s = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+        (desc_len(&s) <= DESC_MAX).then_some(s)
+    };
+    let place = |text: &str| desc.find(text).map_or(0..0, |i| i..i + text.len());
+
+    if desc.starts_with(comment) {
+        return Ok(None);
+    }
+    if let Some(s) = begin(comment, place(comment)) {
+        return Ok(Some(s));
+    }
+    let line = REPLY.find(comment).ok_or("the comment does not fit and has no reply line")?.as_str();
+    if desc.starts_with(line) {
+        return Ok(None);
+    }
+    if let Some(s) = begin(line, place(line)) {
+        return Ok(Some(s));
+    }
+    let old = REPLY.find(desc).ok_or("no room for the reply line")?;
+    begin(line, old.range()).map(Some).ok_or("no room for the reply line")
 }
 
 /// `KITT` when our side pays (Cyrillic А). Empty means the customer pays.
@@ -131,6 +174,8 @@ pub struct State {
     pub buffer: Vec<Option<Task>>,
     pub last_place: String,
     pub next_key: u64,
+    /// The entry being recorded, and the second of its first minute.
+    pub running: Option<(u64, u32)>,
 }
 
 impl State {
@@ -142,6 +187,32 @@ impl State {
 
     pub fn get(&mut self, key: u64) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|e| e.key == key)
+    }
+
+    /// An entry other than `key` that shares time with this range.
+    pub fn overlap(&self, key: u64, date: NaiveDate, from: u16, to: u16) -> Option<&Entry> {
+        self.entries.iter().find(|e| {
+            !e.deleted && e.key != key && e.cur.date == date && e.cur.from < to && from < e.cur.to
+        })
+    }
+
+    /// Parts of `from..to` without an entry.
+    pub fn gaps(&self, date: NaiveDate, from: u16, to: u16) -> Vec<(u16, u16)> {
+        let mut busy: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| !e.deleted && e.cur.date == date)
+            .map(|e| (e.cur.from, e.cur.to))
+            .collect();
+        busy.sort_unstable();
+        let (mut at, mut gaps) = (from, vec![]);
+        for (a, b) in busy.into_iter().chain([(to, to)]) {
+            if a.min(to) > at {
+                gaps.push((at, a.min(to)));
+            }
+            at = at.max(b);
+        }
+        gaps
     }
 
     /// Add tasks we have not seen, refresh the ones we have.
@@ -352,6 +423,58 @@ mod tests {
         s.buffer[10] = None;
         s.fit_buffer();
         assert_eq!(s.buffer.len(), 10);
+    }
+
+    #[test]
+    fn comment_goes_in_front_as_far_as_it_fits() {
+        let line = |n: u32| {
+            format!("Відповідь на Online-звернення https://support.it-enterprise.com/TaskDetails.aspx?TaskCode={n} ;")
+        };
+        let (one, two) = (line(1779966), line(1779967));
+        let comment = format!("{one} {}", "к".repeat(60));
+        let put = |desc: &str| prepend_comment(&comment, desc);
+
+        // Everything fits, up to the last character.
+        assert_eq!(put(""), Ok(Some(comment.clone())));
+        let own = "я".repeat(DESC_MAX - desc_len(&comment) - 1);
+        assert_eq!(put(&own), Ok(Some(format!("{comment} {own}"))));
+        assert_eq!(put(&format!("{comment} {own}")), Ok(None));
+        // One more: only the reply line.
+        let own = own + "я";
+        assert_eq!(put(&own), Ok(Some(format!("{one} {own}"))));
+        assert_eq!(put(&format!("{one} {own}")), Ok(None));
+        // No room for that either: swap the reply line in the description.
+        let own = "я".repeat(DESC_MAX - desc_len(&two) - 1);
+        assert_eq!(put(&format!("{two} {own}")), Ok(Some(format!("{one} {own}"))));
+        // Wherever the old line stood, the new one goes to the beginning.
+        assert_eq!(put(&format!("{own} {two}")), Ok(Some(format!("{one} {own}"))));
+        assert_eq!(put(&format!("{own} {one}")), Ok(Some(format!("{one} {own}"))));
+        assert_eq!(put(&format!("a {comment} b")), Ok(Some(format!("{comment} a b"))));
+        let own = "я".repeat(DESC_MAX);
+        assert!(put(&own).is_err());
+
+        assert!(prepend_comment(" ", "x").is_err());
+        assert!(prepend_comment(&"к".repeat(200), &"я".repeat(100)).is_err());
+        for s in ["відповідь  на онлайн звернення https://link.com;", "Відповідь на online звернення\nhttps://a.b/?c=1  ;"] {
+            assert_eq!(REPLY.find(&format!("{s} далі ; ще")).map(|m| m.as_str()), Some(s));
+        }
+    }
+
+    #[test]
+    fn gaps_and_overlaps() {
+        let mut s = State::default();
+        let date = NaiveDate::default();
+        for (from, to) in [(600, 660), (540, 570), (640, 700), (900, 960)] {
+            s.add(None, Fields { date, from, to, ..Default::default() });
+        }
+        assert_eq!(s.gaps(date, 527, 930), [(527, 540), (570, 600), (700, 900)]);
+        assert_eq!(s.gaps(date, 610, 690), []);
+        assert_eq!(s.gaps(date, 950, 1000), [(960, 1000)]);
+        assert!(s.overlap(0, date, 570, 600).is_none());
+        assert_eq!(s.overlap(0, date, 560, 600).map(|e| e.key), Some(2));
+        assert!(s.overlap(2, date, 560, 600).is_none());
+        s.entries[1].deleted = true;
+        assert!(s.overlap(0, date, 540, 570).is_none());
     }
 
     #[test]
