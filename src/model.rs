@@ -12,6 +12,8 @@ use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::vault::{self, Vault};
+
 /// Buffer slots always shown; the buffer grows past them as needed.
 pub const SLOTS: usize = 9;
 
@@ -315,9 +317,9 @@ impl State {
         conflicts
     }
 
-    pub fn load(path: &Path) -> io::Result<State> {
+    pub fn load(path: &Path, vault: Option<&Vault>) -> io::Result<State> {
         let mut state: State = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Ok(bytes) => serde_json::from_slice(&vault::open(vault, bytes)?)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e),
         };
@@ -326,14 +328,16 @@ impl State {
     }
 
     /// Write to a temporary file and rename, so a crash cannot lose drafts.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    pub fn save(&self, path: &Path, vault: Option<&Vault>) -> io::Result<()> {
+        let plain = serde_json::to_vec(self)?;
+        let bytes = vault.map_or(Ok(plain.clone()), |v| v.seal(&plain))?;
         let tmp = path.with_extension("tmp");
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut file = opts.open(&tmp)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
+        file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(tmp, path)

@@ -82,3 +82,9 @@ work with a Ukrainian or Russian layout active.
 The password is kept in Windows Credential Manager, macOS Keychain, or on Linux
 in the Secret Service keyring. Without a keyring service, Linux falls back to the
 kernel keyring, which is memory only and is cleared on reboot.
+
+Entries and tasks on disk are encrypted (XChaCha20-Poly1305) with a random key kept
+in the same store as `data key`. Data of older versions is encrypted at the first
+start. Do not delete that key: unsent entries cannot be read without it. `logout`
+leaves it alone. On Linux without a keyring service there is no safe place for the
+key, so the data stays plain and the app says so at the top.

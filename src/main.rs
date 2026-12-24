@@ -4,6 +4,7 @@ mod creds;
 mod input;
 mod model;
 mod ui;
+mod vault;
 
 use std::{error::Error, fs, io::stdout, sync::mpsc, thread, time::Duration};
 
@@ -62,12 +63,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("ite-cli is already running in another window".into());
     }
 
+    let vault = match vault::Vault::unlock() {
+        Ok(v) => Some(v),
+        // Starting anyway would set unsent entries aside as unreadable.
+        Err(e) if vault::any_sealed(&dir)? => {
+            return Err(format!("the local data is encrypted, but its key cannot be read: {e}").into());
+        }
+        Err(_) => None,
+    };
     let stored = creds::load(&profile);
     let (req_tx, req_rx) = mpsc::channel();
     let (resp_tx, resp_rx) = mpsc::channel();
     let worker_profile = profile.clone();
     thread::spawn(move || api::worker(base, worker_profile, req_rx, resp_tx));
-    let mut app = app::App::new(req_tx, dir, profile, stored);
+    let mut app = app::App::new(req_tx, dir, profile, stored, vault);
 
     let mut terminal = ratatui::init();
     // Without this protocol a terminal cannot tell Ctrl+Enter from Enter. The Windows

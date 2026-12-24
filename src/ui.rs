@@ -104,7 +104,8 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         (_, false) => "offline ".red(),
         _ => "".into(),
     };
-    let right = Line::from(vec![net, format!("{} ", app.user).fg(DIM), sync]).right_aligned();
+    let plain = if app.vault.is_none() { "data not encrypted ".yellow() } else { "".into() };
+    let right = Line::from(vec![plain, net, format!("{} ", app.user).fg(DIM), sync]).right_aligned();
     let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(right.width() as u16)]).areas(area);
     f.render_widget(left, l);
     f.render_widget(right, r);

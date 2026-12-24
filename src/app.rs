@@ -15,6 +15,7 @@ use crate::{
     creds::Creds,
     input::{TextInput, latin},
     model::*,
+    vault::Vault,
 };
 
 /// Codes the service knows for "place of work".
@@ -98,6 +99,8 @@ pub enum Sync {
 pub struct App {
     pub state: State,
     path: Option<PathBuf>,
+    /// Without it the local data is stored as plain text.
+    pub vault: Option<Vault>,
     dir: PathBuf,
     profile: String,
     login: String,
@@ -127,10 +130,17 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(tx: Sender<Req>, dir: PathBuf, profile: String, creds: Option<Creds>) -> Self {
+    pub fn new(
+        tx: Sender<Req>,
+        dir: PathBuf,
+        profile: String,
+        creds: Option<Creds>,
+        vault: Option<Vault>,
+    ) -> Self {
         let mut app = App {
             state: State { buffer: vec![None; SLOTS], ..Default::default() },
             path: None,
+            vault,
             dir,
             profile,
             login: String::new(),
@@ -178,16 +188,24 @@ impl App {
         if self.path.as_ref() == Some(&path) {
             return;
         }
-        match State::load(&path) {
+        match State::load(&path, self.vault.as_ref()) {
             Ok(s) => self.state = s,
             Err(e) => {
                 // Keep the unreadable file: it may hold unsent entries.
-                let bak = path.with_extension("broken.json");
+                let mut bak = path.with_extension("broken.json");
+                for n in 2.. {
+                    if !bak.exists() {
+                        break;
+                    }
+                    bak = path.with_extension(format!("{n}.broken.json"));
+                }
                 let _ = std::fs::rename(&path, &bak);
                 self.state = State { buffer: vec![None; SLOTS], ..Default::default() };
                 self.fail(format!("Local data was unreadable ({e}), kept as {}", bak.display()));
             }
         }
+        // Encrypts a file written by an older version right away.
+        self.save = path.exists();
         self.path = Some(path);
         self.login = login.into();
         // Nothing of the previous user may leak into this one.
@@ -227,7 +245,7 @@ impl App {
         }
         if std::mem::take(&mut self.save)
             && let Some(path) = &self.path
-            && let Err(e) = self.state.save(path)
+            && let Err(e) = self.state.save(path, self.vault.as_ref())
         {
             self.fail(format!("Could not save local data: {e}"));
         }
@@ -1385,7 +1403,7 @@ mod tests {
     #[test]
     fn numbers_assign_buffer_tasks() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut app = App::new(tx, PathBuf::new(), String::new(), None);
+        let mut app = App::new(tx, PathBuf::new(), String::new(), None, None);
         app.mode = Mode::Normal;
         for n in [1, 2, 11, 12] {
             app.state.buffer.resize(app.state.buffer.len().max(n), None);
@@ -1421,7 +1439,7 @@ mod tests {
     #[test]
     fn commands_work_on_a_selection() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut app = App::new(tx, PathBuf::new(), String::new(), None);
+        let mut app = App::new(tx, PathBuf::new(), String::new(), None, None);
         app.mode = Mode::Normal;
         let task = |kpld, comment: &str| Task {
             kpld,
@@ -1471,7 +1489,7 @@ mod tests {
 
     fn app_with(times: &[(u16, u16)]) -> App {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut app = App::new(tx, PathBuf::new(), String::new(), None);
+        let mut app = App::new(tx, PathBuf::new(), String::new(), None, None);
         app.mode = Mode::Normal;
         // A past day, so that the clock does not matter.
         app.day = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
@@ -1616,9 +1634,40 @@ mod tests {
     }
 
     #[test]
+    fn plain_data_is_encrypted_and_never_thrown_away() {
+        use crate::vault::{is_sealed, test_vault};
+        let dir = std::env::temp_dir().join(format!("ite-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = state_path(&dir, "p", "me");
+        let mut s = State::default();
+        s.add(None, Fields { desc: "чернетка".into(), ..Default::default() });
+        s.save(&path, None).unwrap();
+        assert!(!is_sealed(&std::fs::read(&path).unwrap()));
+        let open = |key| {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(tx, dir.clone(), "p".into(), None, Some(test_vault(key)));
+            app.open_state("me");
+            app.tick();
+            app.state.entries.len()
+        };
+        assert_eq!(open(1), 1);
+        let sealed = std::fs::read(&path).unwrap();
+        assert!(is_sealed(&sealed));
+        assert_eq!(open(1), 1);
+        // With another key the file is set aside, each time under a new name.
+        for name in ["broken.json", "2.broken.json"] {
+            s.save(&path, Some(&test_vault(1))).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(open(2), 0);
+            assert_eq!(std::fs::read(path.with_extension(name)).unwrap(), before);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn only_new_records_get_the_task_comment() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut app = App::new(tx, PathBuf::new(), String::new(), None);
+        let mut app = App::new(tx, PathBuf::new(), String::new(), None, None);
         app.mode = Mode::Normal;
         let t = Task { kpld: 7, name: "Header".into(), comment: "link/7 ;".into(), ..Default::default() };
         let sent = Fields { desc: "зробив".into(), kpld: 3, ..Default::default() };
