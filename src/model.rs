@@ -10,6 +10,7 @@ use std::{
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
+/// Buffer slots always shown; the buffer grows past them as needed.
 pub const SLOTS: usize = 9;
 
 /// Longest description the server stores.
@@ -156,29 +157,41 @@ impl State {
         }
     }
 
+    /// Keep one empty slot at the end, and no more than that past the first nine.
+    pub fn fit_buffer(&mut self) {
+        let used = self.buffer.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        self.buffer.resize((used + 1).max(SLOTS), None);
+    }
+
+    /// Filled slots whose number starts with `digits`, the exact one first.
+    pub fn numbered(&self, digits: &str) -> Vec<(usize, &Task)> {
+        let all = self.buffer.iter().enumerate();
+        all.filter_map(|(i, t)| Some((i, t.as_ref()?)))
+            .filter(|(i, _)| (i + 1).to_string().starts_with(digits))
+            .collect()
+    }
+
     pub fn task(&self, kpld: u64) -> Option<&Task> {
         self.buffer.iter().flatten().chain(&self.tasks).find(|t| t.kpld == kpld)
     }
 
     /// The description after moving an entry from task `old` to `new`.
-    /// Text the user wrote stays; text we filled in for `old` goes.
+    /// Only the task's comment is filled in, never its name. Text the user wrote
+    /// stays; the comment of `old` goes, as does its name, which 0.1 filled in.
     pub fn describe(&self, old: u64, new: &Task, desc: &str) -> String {
-        let default = |t: &Task| t.name.chars().take(DESC_MAX).collect::<String>();
         let mut own = desc.trim();
         if let Some(old) = self.task(old) {
             if !old.comment.is_empty() {
                 own = own.strip_prefix(&old.comment).unwrap_or(own).trim();
             }
-            if own == default(old).trim() {
+            if own == old.name.chars().take(DESC_MAX).collect::<String>().trim() {
                 own = "";
             }
         }
-        if !new.comment.is_empty() && !own.starts_with(&new.comment) {
-            format!("{} {own}", new.comment).trim_end().into()
-        } else if own.is_empty() {
-            default(new)
-        } else {
+        if own.starts_with(&new.comment) {
             own.into()
+        } else {
+            format!("{} {own}", new.comment).trim_end().into()
         }
     }
 
@@ -237,7 +250,7 @@ impl State {
             Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e),
         };
-        state.buffer.resize(SLOTS, None);
+        state.fit_buffer();
         Ok(state)
     }
 
@@ -321,9 +334,24 @@ mod tests {
     }
 
     #[test]
-    fn long_task_names_are_cut_to_fit() {
-        let t = Task { kpld: 1, name: "я".repeat(300), ..Default::default() };
-        assert_eq!(desc_len(&State::default().describe(0, &t, "")), DESC_MAX);
+    fn buffer_grows_and_finds_slots_by_number() {
+        let mut s = State::default();
+        s.fit_buffer();
+        assert_eq!(s.buffer.len(), 9);
+        for n in [1, 2, 9, 11] {
+            s.buffer.resize(s.buffer.len().max(n), None);
+            s.buffer[n - 1] = Some(Task { kpld: n as u64, ..Default::default() });
+            s.fit_buffer();
+        }
+        assert_eq!(s.buffer.len(), 12);
+        let found = |q| s.numbered(q).iter().map(|(i, _)| i + 1).collect::<Vec<_>>();
+        assert_eq!(found("1"), [1, 11]);
+        assert_eq!(found("11"), [11]);
+        assert_eq!(found("2"), [2]);
+        assert!(found("3").is_empty());
+        s.buffer[10] = None;
+        s.fit_buffer();
+        assert_eq!(s.buffer.len(), 10);
     }
 
     #[test]
@@ -342,7 +370,8 @@ mod tests {
         assert_eq!(s.describe(7, &one, "link/7 ; зробив"), "link/7 ; зробив");
         assert_eq!(s.describe(7, &two, "link/7 ; зробив"), "link/8 ; зробив");
         assert_eq!(s.describe(9, &one, "Нарада"), "link/7 ;");
-        assert_eq!(s.describe(7, &plain, "link/7 ;"), "Нарада");
+        assert_eq!(s.describe(7, &plain, "link/7 ;"), "");
+        assert_eq!(s.describe(0, &plain, ""), "");
         assert_eq!(s.describe(0, &plain, "своє"), "своє");
     }
 

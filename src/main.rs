@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut app = app::App::new(req_tx, dir, profile, stored);
 
     let mut terminal = ratatui::init();
-    // Without this protocol a terminal cannot tell Ctrl+1 from 1. The Windows
+    // Without this protocol a terminal cannot tell Ctrl+Enter from Enter. The Windows
     // console reports such keys natively and does not need it.
     let enhanced = !cfg!(windows) && supports_keyboard_enhancement().unwrap_or(false);
     app.basic_keys = !cfg!(windows) && !enhanced;

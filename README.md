@@ -33,20 +33,25 @@ Entries are saved locally as you type them and reach the server only on
 
 | Keys | Fallback | |
 |---|---|---|
-| Ctrl+1 / Ctrl+2 | F1 / F2 | tasks / time tracking |
 | Alt+1 / Alt+2 | Tab | task buffer / time log |
-| Ctrl+Alt+1…9 | 1…9 | assign a buffer task to the entry |
+| 1, 11… | | assign the buffer task with that number |
+| Ctrl+Alt+1…9 | | the same while editing |
 | Ctrl+Enter | F5, S | sync |
 | h l, j k | arrows | day, entry |
 | a, i, t | | add, edit, pick a task |
 
-Assigning a task starts the description with the task's `COMMENT1` (the reply line
-of a support ticket), or with its name if there is none, and copies its pricing
-type `KITT`. **m** switches the entry between the customer paying (empty) and us
-paying (`А`). Both need a server whose `GetPld` returns `comment1` and `kitt`, and
+The buffer grows as you fill it: **Alt+1**, then **a** searches for a task and puts it
+into the first empty slot. Typing `1` assigns task 1 at once if no other number
+starts with 1. Otherwise a box opens: **Enter** takes 1, another `1` takes 11.
+
+Assigning a task to a new record puts its `COMMENT1` (the reply line of a support
+ticket) into the description and nothing else: without a comment the box stays
+empty for your own text. A record already on the server keeps its description.
+Assigning also copies the task's pricing type `KITT`. **m** switches
+the entry between the customer paying (empty) and us paying (`А`). Both need a server whose `GetPld` returns `comment1` and `kitt`, and
 whose `GetPlu`, `AddPlu` and `UpdPlu` handle `KITT`.
 
-The fallbacks are for terminals that cannot report the first set: Ctrl+digit
+The fallbacks are for terminals that cannot report the first set: Ctrl+Enter
 needs the kitty keyboard protocol (foot, kitty, WezTerm, Ghostty, Alacritty), and
 Windows Terminal uses Ctrl+Alt+digit to switch its own tabs. Letter keys also
 work with a Ukrainian or Russian layout active.

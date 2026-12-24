@@ -10,9 +10,9 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, Edit, Login, Mode, PLACES, Page, Pane, Picker, Sync, Target, day_index},
+    app::{App, Edit, Login, Mode, Number, PLACES, Pane, Picker, Sync, Target, day_index},
     input::TextInput,
-    model::{DESC_MAX, Entry, Status, Task, WE_PAY, desc_len, hhmm, last_day, same_month},
+    model::{DESC_MAX, Entry, Status, WE_PAY, desc_len, hhmm, last_day, same_month},
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -25,18 +25,13 @@ pub fn draw(f: &mut Frame, app: &App) {
         return login(f, l);
     }
     header(f, app, head);
-    match app.page {
-        Page::Tasks => tasks(f, app, body),
-        Page::Track => {
-            let [left, right] =
-                Layout::horizontal([Constraint::Percentage(27), Constraint::Min(40)]).areas(body);
-            buffer(f, app, left);
-            log(f, app, right);
-        }
-    }
+    let [left, right] = Layout::horizontal([Constraint::Percentage(27), Constraint::Min(40)]).areas(body);
+    buffer(f, app, left);
+    log(f, app, right);
     footer(f, app, foot);
     match &app.mode {
         Mode::Picker(p) => picker(f, app, p),
+        Mode::Number(n) => number(f, app, n),
         Mode::Help => help(f),
         _ => {}
     }
@@ -83,16 +78,7 @@ fn text_box(f: &mut Frame, area: Rect, title: impl Into<Line<'static>>, t: &Text
 }
 
 fn header(f: &mut Frame, app: &App, area: Rect) {
-    let tab = |name: &'static str, page| {
-        let style = if app.page == page { Style::new().bg(ACCENT).fg(Color::Black).bold() } else { Style::new().fg(DIM) };
-        Span::styled(name, style)
-    };
-    let left = Line::from(vec![
-        tab(" 1 Tasks ", Page::Tasks),
-        " ".into(),
-        tab(" 2 Track ", Page::Track),
-        format!("  {}", app.day.format("%B %Y")).bold(),
-    ]);
+    let left = Line::from(app.day.format(" %B %Y").to_string().bold());
     let n = app.unsynced();
     let sync = match &app.sync {
         Sync::Pull { .. } => " Checking the server… ".black().on_yellow(),
@@ -115,13 +101,12 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn footer(f: &mut Frame, app: &App, area: Rect) {
-    let hint = match (&app.mode, app.page, app.pane) {
-        (Mode::Edit(_), ..) => "Tab/↑↓ next box · +/- 15 min in a time box · Alt+Enter new line · Enter/Esc done",
-        (Mode::Picker(_), ..) => "type to search · ↑↓ choose · Enter pick · Esc close",
-        (Mode::Filter, ..) => "type to search · Enter keep · Esc clear",
-        (_, Page::Tasks, _) => "j/k move · / search · Space add to or remove from buffer · 1-9 put in slot · r refresh · ? help",
-        (_, _, Pane::Buffer) => "j/k move · Enter assign to entry · t pick task · J/K reorder · d remove · Alt+2 log · ? help",
-        _ => "j/k entry · h/l day · a add · i edit · t task · 1-9 from buffer · m who pays · d delete · u undo · y/p copy · ? help",
+    let hint = match (&app.mode, app.pane) {
+        (Mode::Edit(_), _) => "Tab/↑↓ next box · +/- 15 min in a time box · Alt+Enter new line · Enter/Esc done",
+        (Mode::Picker(_), _) => "type to search · ↑↓ choose · Enter pick · Esc close",
+        (Mode::Number(_), _) => "Enter pick · type the rest of the number · ↑↓ choose · Esc close",
+        (_, Pane::Buffer) => "j/k move · Enter assign to entry · a add task · t change · J/K reorder · d remove · Alt+2 log · ? help",
+        _ => "j/k entry · h/l day · a add · i edit · t task · number: buffer task · m who pays · d delete · u undo · y/p copy · ? help",
     };
     let msg = match &app.msg {
         Some((s, true)) => s.as_str().red(),
@@ -131,61 +116,18 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(vec![msg.into(), hint.fg(DIM).into()]), area);
 }
 
-fn tasks(f: &mut Frame, app: &App, area: Rect) {
-    let [search, list, detail] =
-        Layout::vertical([Constraint::Length(3), Constraint::Min(4), Constraint::Length(5)]).areas(area);
-    text_box(f, search, " Search ", &app.filter, matches!(app.mode, Mode::Filter), false);
-
-    let found = app.find_tasks(&app.filter.text(), false);
-    let at = app.task_sel.min(found.len().saturating_sub(1));
-    let rows = found.iter().map(|t| {
-        let slot = app.state.buffer.iter().position(|b| b.as_ref().is_some_and(|b| b.kpld == t.kpld));
-        Row::new([
-            Cell::from(slot.map(|n| (n + 1).to_string()).unwrap_or_default()).fg(Color::Yellow),
-            Cell::from(t.kpld.to_string()).fg(ACCENT),
-            Cell::from(t.obj.clone()).fg(Color::Green),
-            Cell::from(t.kzaj.clone()),
-            Cell::from(t.name.replace('\n', " ")),
-        ])
-    });
-    // Columns as wide as their longest value.
-    let fit = |head: &str, get: fn(&Task) -> usize| {
-        let widest = found.iter().map(|t| get(t)).max().unwrap_or(0);
-        Constraint::Length(widest.max(head.len()).min(24) as u16)
-    };
-    let widths = [
-        Constraint::Length(1),
-        fit("Code", |t| t.kpld.to_string().len()),
-        fit("Object", |t| t.obj.chars().count()),
-        fit("Order", |t| t.kzaj.chars().count()),
-        Constraint::Min(10),
-    ];
-    let table = Table::new(rows, widths)
-        .header(Row::new(["#", "Code", "Object", "Order", "Description"]).fg(DIM))
-        .column_spacing(2)
-        .row_highlight_style(selected())
-        .block(block(format!(" Tasks ({}) ", found.len()), matches!(app.mode, Mode::Normal)));
-    let mut state = TableState::new().with_selected((!found.is_empty()).then_some(at));
-    f.render_stateful_widget(table, list, &mut state);
-
-    if let Some(t) = found.get(at) {
-        let text = Paragraph::new(format!("{}\n{}", t.name, t.comment)).wrap(Wrap { trim: true });
-        f.render_widget(text.block(block(format!(" {} ", t.code()), false)), detail);
-    }
-}
-
 fn buffer(f: &mut Frame, app: &App, area: Rect) {
     let focused = app.pane == Pane::Buffer && matches!(app.mode, Mode::Normal);
     let b = block(" Buffer · Alt+1 ", focused);
     let two_lines = b.inner(area).height >= 18;
     let items = app.state.buffer.iter().enumerate().map(|(i, t)| {
-        let n = format!("{} ", i + 1).fg(Color::Yellow);
+        let n = format!("{:>2} ", i + 1).fg(Color::Yellow);
         match t {
             None => vec![Line::from(vec![n, "·".fg(DIM)])],
             Some(t) => {
                 let name = t.name.replace('\n', " ");
                 if two_lines {
-                    vec![vec![n, t.code().fg(ACCENT)].into(), format!("  {name}").into()]
+                    vec![vec![n, t.code().fg(ACCENT)].into(), format!("   {name}").into()]
                 } else {
                     vec![vec![n, t.kpld.to_string().fg(ACCENT), " ".into(), name.into()].into()]
                 }
@@ -317,7 +259,7 @@ fn details(f: &mut Frame, app: &App, e: &Entry, area: Rect) {
     let place = PLACES.iter().find(|p| p.0 == e.cur.place).map_or(e.cur.place.as_str(), |p| p.1);
     let mut lines = vec![];
     if e.cur.kpld == 0 {
-        lines.push(Line::from("No task: 1-9 from the buffer, t to search".red()));
+        lines.push(Line::from("No task: type its buffer number, or t to search".red()));
     } else {
         lines.push(Line::from(vec![
             format!("{} {} {}  ", e.cur.kpld, e.cur.obj, e.cur.kzaj).fg(ACCENT),
@@ -366,7 +308,7 @@ fn picker(f: &mut Frame, app: &App, p: &Picker) {
         Target::Slot(_) => " Task for this buffer slot ",
     };
     text_box(f, query, title, &p.query, true, false);
-    let found = app.find_tasks(&p.query.text(), true);
+    let found = app.find_tasks(&p.query.text());
     let items = found.iter().map(|t| {
         Line::from(vec![format!("{}  ", t.code()).fg(ACCENT), t.name.replace('\n', " ").into()])
     });
@@ -374,6 +316,24 @@ fn picker(f: &mut Frame, app: &App, p: &Picker) {
         .with_selected((!found.is_empty()).then(|| p.sel.min(found.len() - 1)));
     let b = block(format!(" {} found ", found.len()), false);
     f.render_stateful_widget(List::new(items).highlight_style(selected()).block(b), list, &mut state);
+}
+
+fn number(f: &mut Frame, app: &App, n: &Number) {
+    let found = app.state.numbered(&n.digits);
+    let area = popup(f, f.area().width * 3 / 5, (found.len() as u16 + 5).min(f.area().height * 2 / 3));
+    let [query, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
+    text_box(f, query, " Buffer task number ", &TextInput::new(&n.digits), true, false);
+    let items = found.iter().map(|(i, t)| {
+        let name = t.name.replace('\n', " ");
+        Line::from(vec![
+            format!("{:>2}  ", i + 1).fg(Color::Yellow),
+            format!("{}  ", t.code()).fg(ACCENT),
+            name.into(),
+        ])
+    });
+    let mut state = ListState::default().with_selected(Some(n.sel));
+    let list_widget = List::new(items).highlight_style(selected()).block(block("", false));
+    f.render_stateful_widget(list_widget, list, &mut state);
 }
 
 fn login(f: &mut Frame, l: &Login) {
@@ -395,10 +355,8 @@ fn login(f: &mut Frame, l: &Login) {
 
 fn help(f: &mut Frame) {
     const KEYS: &[(&str, &str)] = &[
-        ("Ctrl+1  F1", "tasks page"),
-        ("Ctrl+2  F2", "tracking page"),
         ("Alt+1  Alt+2  Tab", "buffer / time log"),
-        ("Ctrl+Alt+1…9  1…9", "assign that buffer task to the entry"),
+        ("1, 11…  Ctrl+Alt+1…9", "assign the buffer task with that number"),
         ("Ctrl+Enter  F5  S", "send changes to the server"),
         ("r", "reload from the server"),
         ("", ""),
@@ -408,6 +366,7 @@ fn help(f: &mut Frame) {
         ("a", "add an entry after the last one"),
         ("i  Enter", "edit description and time"),
         ("t", "search for a task"),
+        ("Alt+1, then a", "add a task to the buffer"),
         ("m", "who pays: customer or us (А)"),
         ("w", "change place of work"),
         ("y p", "copy and paste an entry"),
@@ -418,7 +377,7 @@ fn help(f: &mut Frame) {
     ];
     let area = popup(f, 66, KEYS.len() as u16 + 2);
     let rows = KEYS.iter().map(|(k, v)| Row::new([Cell::from(*k).fg(ACCENT), Cell::from(*v)]));
-    let table = Table::new(rows, [Constraint::Length(20), Constraint::Min(20)]);
+    let table = Table::new(rows, [Constraint::Length(21), Constraint::Min(20)]);
     f.render_widget(table.block(block(" Keys ", true)), area);
 }
 

@@ -31,12 +31,6 @@ pub const PLACES: [(&str, &str); 9] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    Tasks,
-    Track,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Buffer,
     Log,
@@ -61,6 +55,15 @@ pub struct Picker {
     pub sel: usize,
 }
 
+/// Choosing a buffer task by number when the digits so far fit several.
+pub struct Number {
+    pub key: u64,
+    pub digits: String,
+    pub sel: usize,
+    /// The edit that was open, to return to.
+    back: Option<Edit>,
+}
+
 pub struct Login {
     /// Login, password.
     pub boxes: [TextInput; 2],
@@ -73,7 +76,7 @@ pub enum Mode {
     Normal,
     Edit(Edit),
     Picker(Picker),
-    Filter,
+    Number(Number),
     Help,
     Login(Login),
 }
@@ -93,20 +96,17 @@ pub struct App {
     login: String,
     tx: Sender<Req>,
     pub mode: Mode,
-    pub page: Page,
     pub pane: Pane,
     pub day: NaiveDate,
     pub sel: Option<u64>,
     pub slot: usize,
-    pub task_sel: usize,
-    pub filter: TextInput,
     pub sync: Sync,
     pub user: String,
     pub online: bool,
     pub waiting: usize,
     pub badges: HashMap<NaiveDate, (u16, Option<u16>)>,
     pub msg: Option<(String, bool)>,
-    /// Terminal cannot report Ctrl+digit; show the fallback keys instead.
+    /// Terminal cannot report Ctrl+Enter; show the fallback keys instead.
     pub basic_keys: bool,
     pub quit: bool,
     loaded: HashSet<NaiveDate>,
@@ -127,13 +127,10 @@ impl App {
             login: String::new(),
             tx,
             mode: Mode::Normal,
-            page: Page::Track,
             pane: Pane::Log,
             day: Local::now().date_naive(),
             sel: None,
             slot: 0,
-            task_sel: 0,
-            filter: TextInput::default(),
             sync: Sync::Idle,
             user: String::new(),
             online: false,
@@ -210,10 +207,9 @@ impl App {
         if self.search_at.is_some_and(|t| Instant::now() >= t) {
             self.search_at = None;
             let q = match &self.mode {
-                Mode::Picker(p) => p.query.text(),
-                _ => self.filter.text(),
+                Mode::Picker(p) => p.query.text().trim().to_string(),
+                _ => String::new(),
             };
-            let q = q.trim().to_string();
             if self.online && !q.is_empty() && self.hits.0 != q {
                 self.send(Req::Search(q));
             }
@@ -242,15 +238,13 @@ impl App {
         v
     }
 
-    /// Local matches, then whatever the server found for the same text.
-    pub fn find_tasks(&self, query: &str, buffer_first: bool) -> Vec<&Task> {
+    /// Local matches and whatever the server found for the same text, buffer first.
+    pub fn find_tasks(&self, query: &str) -> Vec<&Task> {
         let q = query.trim().to_lowercase();
         let hits: &[u64] = if self.hits.0.to_lowercase() == q { &self.hits.1 } else { &[] };
         let mut v: Vec<&Task> =
             self.state.tasks.iter().filter(|t| t.matches(&q) || hits.contains(&t.kpld)).collect();
-        if buffer_first {
-            v.sort_by_key(|t| !self.state.buffer.iter().flatten().any(|b| b.kpld == t.kpld));
-        }
+        v.sort_by_key(|t| !self.state.buffer.iter().flatten().any(|b| b.kpld == t.kpld));
         v
     }
 
@@ -528,7 +522,9 @@ impl App {
             Mode::Edit(ed) if ed.key == key => ed.boxes[0].text(),
             _ => self.state.get(key).map(|e| e.cur.desc.clone()).unwrap_or_default(),
         };
-        let desc = self.state.describe(was, t, &text);
+        // The comment is for new records; one the server has keeps its text.
+        let new = self.state.get(key).is_some_and(|e| e.base.is_none());
+        let desc = if new { self.state.describe(was, t, &text) } else { text };
         if let Some(e) = self.state.get(key) {
             let old = std::mem::replace(&mut e.cur.kpld, t.kpld);
             if old != t.kpld {
@@ -548,10 +544,73 @@ impl App {
     }
 
     fn assign_slot(&mut self, n: usize) {
-        let Some(t) = self.state.buffer[n].clone() else {
-            return self.say(format!("Buffer slot {} is empty, fill it on the Tasks page", n + 1));
+        let Some(t) = self.state.buffer.get(n).cloned().flatten() else {
+            return self.say(format!("Buffer slot {} is empty, Alt+1 and t fill it", n + 1));
         };
         if let Some(key) = self.selected() {
+            self.assign(key, &t);
+        }
+    }
+
+    /// A digit was typed: assign the task if only one number starts with it,
+    /// otherwise open the box to press Enter or type the rest.
+    fn number(&mut self, d: usize) {
+        if self.state.numbered(&d.to_string()).len() < 2 {
+            let n = self.state.numbered(&d.to_string()).first().map_or(d - 1, |x| x.0);
+            return self.assign_slot(n);
+        }
+        let Some(key) = self.selected() else { return };
+        let back = match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Edit(e) => Some(e),
+            _ => None,
+        };
+        self.mode = Mode::Number(Number { key, digits: d.to_string(), sel: 0, back });
+    }
+
+    /// Close the number box, returning to the edit it was opened from.
+    fn close_number(&mut self) {
+        if let Mode::Number(n) = &mut self.mode {
+            self.mode = n.back.take().map_or(Mode::Normal, Mode::Edit);
+        }
+    }
+
+    fn key_number(&mut self, k: KeyEvent, ch: char) {
+        let Mode::Number(n) = &mut self.mode else { return };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let found = self.state.numbered(&n.digits);
+        let mut pick = found.get(n.sel).map(|(_, t)| (*t).clone());
+        match (k.code, ch) {
+            (KeyCode::Esc, _) => return self.close_number(),
+            (_, 'c') if ctrl => return self.close_number(),
+            (KeyCode::Down | KeyCode::Tab, _) | (_, 'j' | 'n') => {
+                n.sel = (n.sel + 1).min(found.len().saturating_sub(1));
+                return;
+            }
+            (KeyCode::Up | KeyCode::BackTab, _) | (_, 'k' | 'p') => {
+                n.sel = n.sel.saturating_sub(1);
+                return;
+            }
+            (KeyCode::Backspace, _) => {
+                n.digits.pop();
+                n.sel = 0;
+                return;
+            }
+            (KeyCode::Enter, _) => {}
+            (_, '0'..='9') => {
+                let digits = format!("{}{ch}", n.digits);
+                let found = self.state.numbered(&digits);
+                // A digit that leads nowhere is ignored.
+                if found.is_empty() {
+                    return;
+                }
+                pick = (found.len() == 1).then(|| found[0].1.clone());
+                (n.digits, n.sel) = (digits, 0);
+            }
+            _ => return,
+        }
+        if let Some(t) = pick {
+            let key = n.key;
+            self.close_number();
             self.assign(key, &t);
         }
     }
@@ -573,6 +632,7 @@ impl App {
 
     /// Store the open edit. False if it is not valid and stays open.
     fn commit_edit(&mut self) -> bool {
+        self.close_number();
         let Mode::Edit(ed) = &mut self.mode else { return true };
         let (key, desc) = (ed.key, ed.boxes[0].text().trim().to_string());
         if desc_len(&desc) > DESC_MAX {
@@ -624,11 +684,6 @@ impl App {
                 p.sel = 0;
                 self.search_soon();
             }
-            Mode::Filter => {
-                self.filter.insert(line.trim());
-                self.task_sel = 0;
-                self.search_soon();
-            }
             _ => {}
         }
     }
@@ -644,7 +699,7 @@ impl App {
             KeyCode::Char(c) => latin(c),
             _ => '\0',
         };
-        if ctrl && ch == 'q' || ctrl && ch == 'c' && !matches!(self.mode, Mode::Edit(_) | Mode::Picker(_)) {
+        if ctrl && ch == 'q' || ctrl && ch == 'c' && !matches!(self.mode, Mode::Edit(_) | Mode::Picker(_) | Mode::Number(_)) {
             self.quit = self.commit_edit();
             return;
         }
@@ -653,15 +708,13 @@ impl App {
         }
 
         // Shortcuts that work everywhere.
-        let digit = ch.to_digit(10).filter(|d| *d > 0).map(|d| d as usize - 1);
+        let digit = ch.to_digit(10).filter(|d| *d > 0).map(|d| d as usize);
         match (k.code, digit) {
-            (_, Some(n)) if ctrl && alt => return self.slot_key(n),
-            (_, Some(0)) if ctrl => return self.show(Page::Tasks, self.pane),
-            (_, Some(1)) if ctrl => return self.show(Page::Track, self.pane),
-            (_, Some(0)) if alt => return self.show(Page::Track, Pane::Buffer),
-            (_, Some(1)) if alt => return self.show(Page::Track, Pane::Log),
-            (KeyCode::F(1), _) => return self.show(Page::Tasks, self.pane),
-            (KeyCode::F(2), _) => return self.show(Page::Track, self.pane),
+            (_, Some(n)) if ctrl && alt && matches!(self.mode, Mode::Normal | Mode::Edit(_)) => {
+                return self.number(n);
+            }
+            (_, Some(1)) if alt && !ctrl => return self.show(Pane::Buffer),
+            (_, Some(2)) if alt && !ctrl => return self.show(Pane::Log),
             (KeyCode::F(5), _) => return self.start_sync(),
             (KeyCode::Enter, _) if ctrl => return self.start_sync(),
             _ => {}
@@ -670,7 +723,7 @@ impl App {
         match &self.mode {
             Mode::Edit(_) => self.key_edit(k),
             Mode::Picker(_) => self.key_picker(k, ctrl.then_some(ch)),
-            Mode::Filter => self.key_filter(k),
+            Mode::Number(_) => self.key_number(k, ch),
             Mode::Help => self.mode = Mode::Normal,
             Mode::Normal | Mode::Login(_) => {
                 self.msg = None;
@@ -679,7 +732,6 @@ impl App {
                     (_, '?') => self.mode = Mode::Help,
                     (_, 'S') => self.start_sync(),
                     (_, 'r') if !ctrl => self.refresh(),
-                    _ if self.page == Page::Tasks => self.key_tasks(k, ch, ctrl, digit),
                     _ if self.pane == Pane::Buffer => self.key_buffer(k, ch, digit),
                     _ => self.key_log(k, ch, digit),
                 }
@@ -687,19 +739,10 @@ impl App {
         }
     }
 
-    fn show(&mut self, page: Page, pane: Pane) {
+    fn show(&mut self, pane: Pane) {
         if self.commit_edit() {
             self.mode = Mode::Normal;
-            (self.page, self.pane) = (page, pane);
-        }
-    }
-
-    /// Ctrl+Alt+N: fill a slot on the Tasks page, otherwise assign from it.
-    fn slot_key(&mut self, n: usize) {
-        if self.page == Page::Tasks {
-            self.put_in_slot(n);
-        } else if !matches!(self.mode, Mode::Picker(_)) {
-            self.assign_slot(n);
+            self.pane = pane;
         }
     }
 
@@ -772,7 +815,7 @@ impl App {
     fn key_picker(&mut self, k: KeyEvent, ctrl: Option<char>) {
         let Mode::Picker(p) = &self.mode else { return };
         let (target, sel, query) = (p.target, p.sel, p.query.text());
-        let list = self.find_tasks(&query, true);
+        let list = self.find_tasks(&query);
         let count = list.len();
         let picked = list.get(sel).map(|t| (*t).clone());
         let Mode::Picker(p) = &mut self.mode else { return };
@@ -787,10 +830,7 @@ impl App {
                 self.mode = Mode::Normal;
                 match target {
                     Target::Entry(key) => self.assign(key, &t),
-                    Target::Slot(n) => {
-                        self.state.buffer[n] = Some(t);
-                        self.save = true;
-                    }
+                    Target::Slot(n) => self.put_in_slot(n, t),
                 }
             }
             _ => {
@@ -802,30 +842,7 @@ impl App {
         }
     }
 
-    fn key_filter(&mut self, k: KeyEvent) {
-        match k.code {
-            KeyCode::Esc => {
-                self.filter = TextInput::default();
-                self.task_sel = 0;
-                self.mode = Mode::Normal;
-            }
-            KeyCode::Enter | KeyCode::Down => self.mode = Mode::Normal,
-            _ => {
-                let old = self.filter.text();
-                if self.filter.key(k) && self.filter.text() != old {
-                    self.task_sel = 0;
-                    self.search_soon();
-                }
-            }
-        }
-    }
-
-    fn current_task(&self) -> Option<Task> {
-        self.find_tasks(&self.filter.text(), false).get(self.task_sel).map(|t| (*t).clone())
-    }
-
-    fn put_in_slot(&mut self, n: usize) {
-        let Some(t) = self.current_task() else { return };
+    fn put_in_slot(&mut self, n: usize, t: Task) {
         // A task sits in one slot at most.
         for s in &mut self.state.buffer {
             if s.as_ref().is_some_and(|b| b.kpld == t.kpld) {
@@ -834,79 +851,49 @@ impl App {
         }
         self.say(format!("{} is now buffer task {}", t.code(), n + 1));
         self.state.buffer[n] = Some(t);
+        self.buffer_changed();
+    }
+
+    fn buffer_changed(&mut self) {
+        self.state.fit_buffer();
+        self.slot = self.slot.min(self.state.buffer.len() - 1);
         self.save = true;
     }
 
-    fn key_tasks(&mut self, k: KeyEvent, ch: char, ctrl: bool, digit: Option<usize>) {
-        let last = self.find_tasks(&self.filter.text(), false).len().saturating_sub(1);
-        let at = self.task_sel.min(last);
-        self.task_sel = match (k.code, ch) {
-            (KeyCode::PageDown, _) | (_, 'd') if ctrl || k.code == KeyCode::PageDown => (at + 15).min(last),
-            (KeyCode::PageUp, _) | (_, 'u') if ctrl || k.code == KeyCode::PageUp => at.saturating_sub(15),
-            (KeyCode::Down, _) | (_, 'j') => (at + 1).min(last),
-            (KeyCode::Up, _) | (_, 'k') => at.saturating_sub(1),
-            (KeyCode::Home, _) | (_, 'g') => 0,
-            (KeyCode::End, _) | (_, 'G') => last,
-            _ => at,
-        };
-        match (k.code, ch) {
-            (_, '/' | '.') => {
-                let len = self.filter.len();
-                self.filter.cursor = len;
-                self.mode = Mode::Filter;
-            }
-            (KeyCode::Esc, _) => {
-                self.filter = TextInput::default();
-                self.task_sel = 0;
-            }
-            (KeyCode::Enter, _) | (_, ' ') => {
-                let Some(t) = self.current_task() else { return };
-                let slot = |x: &Option<Task>| x.as_ref().is_some_and(|b| b.kpld == t.kpld);
-                if let Some(n) = self.state.buffer.iter().position(slot) {
-                    self.state.buffer[n] = None;
-                    self.save = true;
-                    self.say(format!("Removed from buffer slot {}", n + 1));
-                } else if let Some(n) = self.state.buffer.iter().position(Option::is_none) {
-                    self.put_in_slot(n);
-                } else {
-                    self.say("The buffer is full, 1-9 replaces a slot");
-                }
-            }
-            _ => {
-                if let Some(n) = digit {
-                    self.put_in_slot(n);
-                }
-            }
-        }
-    }
-
     fn key_buffer(&mut self, k: KeyEvent, ch: char, digit: Option<usize>) {
-        let n = self.slot;
+        let last = self.state.buffer.len() - 1;
+        let n = self.slot.min(last);
         match (k.code, ch) {
-            (KeyCode::Down, _) | (_, 'j') => self.slot = (n + 1).min(SLOTS - 1),
+            (KeyCode::Down, _) | (_, 'j') => self.slot = (n + 1).min(last),
             (KeyCode::Up, _) | (_, 'k') => self.slot = n.saturating_sub(1),
             (_, 'g') => self.slot = 0,
-            (_, 'G') => self.slot = SLOTS - 1,
-            (_, 'J') if n + 1 < SLOTS => {
+            (_, 'G') => self.slot = last,
+            (_, 'J') if n < last => {
                 self.state.buffer.swap(n, n + 1);
                 self.slot = n + 1;
-                self.save = true;
+                self.buffer_changed();
             }
             (_, 'K') if n > 0 => {
                 self.state.buffer.swap(n, n - 1);
                 self.slot = n - 1;
-                self.save = true;
+                self.buffer_changed();
             }
             (_, 'd' | 'x') | (KeyCode::Delete, _) => {
                 self.state.buffer[n] = None;
-                self.save = true;
+                self.buffer_changed();
+            }
+            (_, 'a') => {
+                // The last slot is always empty.
+                self.slot = self.state.buffer.iter().position(Option::is_none).unwrap_or(last);
+                self.pick(Target::Slot(self.slot));
             }
             (_, 't') => self.pick(Target::Slot(n)),
+            (KeyCode::Enter, _) if self.state.buffer[n].is_none() => self.pick(Target::Slot(n)),
             (KeyCode::Enter, _) => self.assign_slot(n),
             (_, 'l') | (KeyCode::Right | KeyCode::Tab | KeyCode::Esc, _) => self.pane = Pane::Log,
             _ => {
                 if let Some(d) = digit {
-                    self.assign_slot(d);
+                    self.number(d);
                 }
             }
         }
@@ -968,7 +955,7 @@ impl App {
             (KeyCode::Tab, _) => self.pane = Pane::Buffer,
             _ => {
                 if let Some(d) = digit {
-                    self.assign_slot(d);
+                    self.number(d);
                 }
             }
         }
@@ -1038,4 +1025,62 @@ fn entries_n(n: usize) -> String {
 /// The day of the month as an index into the strip of days.
 pub fn day_index(d: NaiveDate) -> usize {
     d.day0() as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_assign_buffer_tasks() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, PathBuf::new(), String::new(), None);
+        app.mode = Mode::Normal;
+        for n in [1, 2, 11, 12] {
+            app.state.buffer.resize(app.state.buffer.len().max(n), None);
+            app.put_in_slot(n - 1, Task { kpld: n as u64, ..Default::default() });
+        }
+        app.on_key(KeyCode::Char('a').into());
+        let key = app.sel.unwrap();
+        let mut kpld = |keys: &[KeyCode]| {
+            app.state.get(key).unwrap().cur.kpld = 0;
+            keys.iter().for_each(|k| app.on_key((*k).into()));
+            (app.state.get(key).unwrap().cur.kpld, matches!(app.mode, Mode::Number(_)))
+        };
+        use KeyCode::*;
+        assert_eq!(kpld(&[Char('2')]), (2, false));
+        assert_eq!(kpld(&[Char('1')]), (0, true));
+        assert_eq!(kpld(&[Enter]), (1, false));
+        assert_eq!(kpld(&[Char('1'), Char('1')]), (11, false));
+        assert_eq!(kpld(&[Char('1'), Down, Down, Enter]), (12, false));
+        assert_eq!(kpld(&[Char('1'), Esc]), (0, false));
+        assert_eq!(kpld(&[Char('5')]), (0, false));
+
+        // From an open edit: the typed text survives.
+        app.on_key(Char('i').into());
+        app.on_key(Char('x').into());
+        app.on_key(KeyEvent::new(Char('1'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        app.on_key(Char('2').into());
+        assert!(matches!(app.mode, Mode::Edit(_)));
+        app.on_key(Enter.into());
+        let e = app.state.get(key).unwrap();
+        assert_eq!((e.cur.kpld, e.cur.desc.as_str()), (12, "x"));
+    }
+
+    #[test]
+    fn only_new_records_get_the_task_comment() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, PathBuf::new(), String::new(), None);
+        app.mode = Mode::Normal;
+        let t = Task { kpld: 7, name: "Header".into(), comment: "link/7 ;".into(), ..Default::default() };
+        let sent = Fields { desc: "зробив".into(), kpld: 3, ..Default::default() };
+        let new = app.state.add(None, Fields::default());
+        let old = app.state.add(Some((1, sent.clone())), sent);
+        app.assign(new, &t);
+        app.assign(old, &t);
+        let e = app.state.get(new).unwrap();
+        assert_eq!((e.cur.kpld, e.cur.desc.as_str()), (7, "link/7 ;"));
+        let e = app.state.get(old).unwrap();
+        assert_eq!((e.cur.kpld, e.cur.desc.as_str()), (7, "зробив"));
+    }
 }
